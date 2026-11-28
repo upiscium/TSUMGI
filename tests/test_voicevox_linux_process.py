@@ -1349,3 +1349,58 @@ def test_dead_process_and_other_readlink_errors_still_fail(monkeypatch):
     monkeypatch.setattr(os, "readlink", denied)
     with pytest.raises(VoicevoxOwnedProcessError):
         _process_socket_inodes(os.getpid())
+
+
+async def test_pre_spawn_refusal_is_clean_and_runtime_stops_stopped(tmp_path):
+    """#308 D3: a refused private HOME spawns nothing; stop() succeeds (STOPPED)."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    home.chmod(0o755)  # shared HOME: refused before any process exists
+    spec, launch, _, _ = setup(tmp_path)
+    controller = LinuxVoicevoxOwnedProcessControl(
+        config=spec, launch_spec=replace(launch, private_home=str(home))
+    )
+    runtime = VoicevoxOwnedManagedRuntime(config=spec, process=controller, engine=FakeEngine())
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_start_failed"):
+        await runtime.start()
+    assert controller._proc is None and controller._nonce is None
+    assert controller._aborted is False
+    assert runtime._cleanup_uncertain is False
+    await runtime.stop()
+    assert (await runtime.health()).state is RuntimeHealthState.STOPPED
+    await runtime.release()
+
+
+async def test_launch_refusals_before_spawn_are_typed_and_leave_the_controller_reusable(tmp_path):
+    spec, launch, runner, controller = setup(tmp_path)
+    from tsumgi.runtime.providers.voicevox_linux_process import VoicevoxLaunchRefusedError
+
+    nonce = "22222222-2222-4222-8222-222222222222"
+    runner.write_text(runner.read_text() + "# drift\n")  # pinned auxiliary digest mismatch
+    with pytest.raises(VoicevoxLaunchRefusedError):
+        await controller.launch(config=spec, nonce=nonce)
+    assert controller._proc is None and controller._aborted is False
+    with pytest.raises(VoicevoxLaunchRefusedError):
+        await controller.launch(config=replace(spec, owner_uid=spec.owner_uid + 1), nonce=nonce)
+    assert issubclass(VoicevoxLaunchRefusedError, VoicevoxOwnedProcessError)
+
+
+async def test_failure_after_the_spawn_call_stays_fail_closed(tmp_path, monkeypatch):
+    """The spawn call itself failing is NOT proof that nothing was created."""
+    from tsumgi.runtime.providers.voicevox_linux_process import VoicevoxLaunchRefusedError
+
+    spec, _launch, _runner, controller = setup(tmp_path)
+
+    async def failing_spawn(*_args, **_kwargs):
+        raise OSError("exec failed")
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", failing_spawn)
+    runtime = VoicevoxOwnedManagedRuntime(config=spec, process=controller, engine=FakeEngine())
+    with pytest.raises(VoicevoxOwnedProcessError) as error:
+        await controller.launch(config=spec, nonce="33333333-3333-4333-8333-333333333333")
+    assert not isinstance(error.value, VoicevoxLaunchRefusedError)
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_start_failed"):
+        await runtime.start()
+    assert runtime._cleanup_uncertain is True
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_owned_stop_failed"):
+        await runtime.stop()

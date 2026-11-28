@@ -13,6 +13,7 @@ from tsumgi.execution import JobExecutionError
 from tsumgi.runtime.contracts import RuntimeHealthState
 from tsumgi.runtime.lifecycle import RuntimeLifecycleManager
 from tsumgi.runtime.providers.voicevox_managed import (
+    VoicevoxLaunchRefused,
     VoicevoxOwnedManagedRuntime,
     VoicevoxOwnedRuntimeSpec,
     VoicevoxProcessObservation,
@@ -734,3 +735,73 @@ async def test_cleanup_requested_during_start_preflight_never_restores_admission
             await asyncio.gather(cleanup, return_exceptions=True)
         if not runtime._released:
             await runtime.release()
+
+
+class RefusingProcess(FakeProcess):
+    """launch() fails; ``refuse`` says whether it proves that nothing was spawned."""
+
+    def __init__(self, refuse):
+        super().__init__()
+        self.refuse = refuse
+
+    async def launch(self, *, config, nonce):
+        self.launch_calls += 1
+        if self.refuse:
+            raise VoicevoxLaunchRefused()
+        raise RuntimeError("spawn effects unknown")
+
+    async def stop_owned(self, *, nonce):
+        self.stop_nonces.append(nonce)
+        raise RuntimeError("unknown nonce has no authority")
+
+
+@pytest.mark.asyncio
+async def test_launch_refused_before_spawn_is_not_cleanup_uncertain_and_stops_clean(tmp_path):
+    """#308 D3: nothing was spawned, so there is nothing to clean up."""
+    process = RefusingProcess(refuse=True)
+    runtime = VoicevoxOwnedManagedRuntime(
+        config=make_spec(tmp_path), engine=FakeEngine(), process=process
+    )
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_start_failed"):
+        await runtime.start()
+    assert process.launch_calls == 1
+    assert process.stop_nonces == []  # no stop_owned call with an unknown nonce
+    assert runtime._cleanup_uncertain is False and runtime._nonce is None
+    assert (await runtime.health()).state is RuntimeHealthState.FAILED
+    with pytest.raises(VoicevoxRuntimeFailure, match="not_ready"):
+        runtime.executor()
+    await runtime.stop()  # must not raise voicevox_owned_stop_failed
+    assert (await runtime.health()).state is RuntimeHealthState.STOPPED
+    assert runtime._cleanup_uncertain is False
+    assert process.stop_nonces == []
+    await runtime.release()
+    assert (await runtime.health()).state is RuntimeHealthState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_launch_refused_before_spawn_then_release_succeeds(tmp_path):
+    process = RefusingProcess(refuse=True)
+    engine = FakeEngine()
+    runtime = VoicevoxOwnedManagedRuntime(
+        config=make_spec(tmp_path), engine=engine, process=process
+    )
+    with pytest.raises(VoicevoxRuntimeFailure):
+        await runtime.start()
+    await runtime.release()
+    assert engine.closed == 1 and runtime._cleanup_uncertain is False
+
+
+@pytest.mark.asyncio
+async def test_launch_failure_without_proof_of_no_spawn_still_fails_closed(tmp_path):
+    """A generic launch error (effects unknown) keeps the fail-closed behaviour."""
+    process = RefusingProcess(refuse=False)
+    runtime = VoicevoxOwnedManagedRuntime(
+        config=make_spec(tmp_path), engine=FakeEngine(), process=process
+    )
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_start_failed"):
+        await runtime.start()
+    assert len(process.stop_nonces) == 1
+    assert runtime._cleanup_uncertain is True
+    with pytest.raises(VoicevoxRuntimeFailure, match="voicevox_owned_stop_failed"):
+        await runtime.stop()
+    assert (await runtime.health()).state is RuntimeHealthState.FAILED

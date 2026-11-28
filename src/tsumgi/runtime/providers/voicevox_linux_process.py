@@ -19,7 +19,9 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from .voicevox_managed import VoicevoxOwnedRuntimeSpec, VoicevoxProcessObservation
+from .voicevox_managed import (
+    VoicevoxLaunchRefused, VoicevoxOwnedRuntimeSpec, VoicevoxProcessObservation,
+)
 
 _PIN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _MAX_FILE = 16 * 1024 * 1024 * 1024
@@ -30,6 +32,10 @@ class VoicevoxOwnedProcessError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("VOICEVOX owned process unavailable")
+
+
+class VoicevoxLaunchRefusedError(VoicevoxOwnedProcessError, VoicevoxLaunchRefused):
+    """Refused before any child was created (#308 D3): nothing to clean up."""
 
 
 def _fail() -> None:
@@ -506,14 +512,20 @@ class LinuxVoicevoxOwnedProcessControl:
                 or config.owner_uid != os.geteuid()
                 or os.getegid() != os.getgid()
             ):
-                _fail()
+                raise VoicevoxLaunchRefusedError()
             port = self._port(config)
+            # Every refusal up to the spawn call is a clean, complete failure:
+            # no child, listener or nonce exists, so the runtime has nothing
+            # to stop. After this block any failure stays fail-closed.
             try:
                 artifacts = await asyncio.to_thread(
                     self._check_before_launch, config, port
                 )
                 exe_identity, model_identity, aux_identity = artifacts
                 child_env = await asyncio.to_thread(_launch_environment, self._launch_spec)
+            except Exception:  # noqa: BLE001 - fixed error only
+                raise VoicevoxLaunchRefusedError() from None
+            try:
                 spawn = asyncio.create_task(
                     asyncio.create_subprocess_exec(
                         config.executable_path,

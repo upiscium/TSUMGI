@@ -50,6 +50,16 @@ class VoicevoxRuntimeFailure(RuntimeError):
     """Redacted runtime failure: never concatenate process/HTTP exceptions."""
 
 
+class VoicevoxLaunchRefused(RuntimeError):
+    """``launch`` refused BEFORE any process was created (#308 D3).
+
+    A controller raises (a subclass of) this only when it can prove that no
+    child exists and nothing needs cleanup, for example a refused private HOME
+    or a foreign listener on the port. Any other launch error, and any
+    cancellation, stays fail-closed: the process effects are unknown.
+    """
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class VoicevoxOwnedRuntimeSpec:
     adapter: VoicevoxAdapterConfig
@@ -172,6 +182,7 @@ class VoicevoxOwnedProcessControl(Protocol):
     async def endpoint_owner(self) -> int | None: ...
     async def inspect(self) -> VoicevoxProcessObservation | None: ...
     async def launch(self, *, config: VoicevoxOwnedRuntimeSpec, nonce: str) -> None: ...
+    # launch() raises VoicevoxLaunchRefused only for a refusal before any spawn.
     async def stop_owned(self, *, nonce: str) -> None: ...
 
 
@@ -351,6 +362,8 @@ class VoicevoxOwnedManagedRuntime(ManagedRuntime):
         self._release_requested = False
         self._lock = asyncio.Lock()
         self._cleanup_uncertain = False
+        # True once launch() proved a refusal before any process was created.
+        self._nothing_spawned = False
 
     def _health(
         self, state: RuntimeHealthState, code: str | None = None
@@ -447,6 +460,7 @@ class VoicevoxOwnedManagedRuntime(ManagedRuntime):
                     or self._state is not RuntimeHealthState.STOPPED
                 ):
                     raise VoicevoxRuntimeFailure("voicevox_runtime_unavailable")
+                self._nothing_spawned = False
                 self._nonce = str(uuid4())
                 self._state = RuntimeHealthState.STARTING
                 async with asyncio.timeout(self._config.startup_timeout_seconds):
@@ -469,6 +483,13 @@ class VoicevoxOwnedManagedRuntime(ManagedRuntime):
                 self._state = RuntimeHealthState.FAILED
                 self._cleanup_uncertain = True
                 nonce = self._nonce
+                if isinstance(error, VoicevoxLaunchRefused):
+                    # Refused before any spawn: there is no process, listener
+                    # or HOME to clean up, so there is nothing to be uncertain
+                    # about and no unknown-nonce stop_owned call to fail.
+                    self._nothing_spawned = True
+                    self._nonce = None
+                    nonce = None
                 if nonce is not None:
                     try:
                         await self._process.stop_owned(nonce=nonce)
@@ -612,7 +633,9 @@ class VoicevoxOwnedManagedRuntime(ManagedRuntime):
         self._nonce = None
         self._pid = None
         self._cleanup_uncertain = False
-        if self._state is not RuntimeHealthState.FAILED:
+        if self._state is not RuntimeHealthState.FAILED or self._nothing_spawned:
+            # A start refused before any spawn leaves nothing that failed
+            # afterwards, so the verified stop ends in STOPPED, not FAILED.
             self._state = RuntimeHealthState.STOPPED
 
     async def release(self) -> None:
