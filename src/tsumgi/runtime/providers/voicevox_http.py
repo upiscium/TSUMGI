@@ -15,7 +15,7 @@ import re
 from dataclasses import dataclass
 from urllib.parse import urlencode, urlsplit
 
-from .voicevox import VoicevoxAdapterConfig, _validate_query
+from .voicevox import VoicevoxAdapterConfig, VoicevoxQueryTooLarge, _validate_query
 
 _JSON_TYPE = "application/json"
 _WAV_TYPE = "audio/wav"
@@ -32,6 +32,14 @@ class VoicevoxHttpError(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__("VOICEVOX loopback HTTP transport unavailable")
+
+
+class VoicevoxResponseTooLarge(VoicevoxHttpError):
+    """A response body exceeded its byte cap (still the same redacted diagnostic)."""
+
+
+class VoicevoxQueryTooLargeError(VoicevoxResponseTooLarge, VoicevoxQueryTooLarge):
+    """The /audio_query answer exceeded the query byte cap (#308 D2)."""
 
 
 def _invalid() -> ValueError:
@@ -162,7 +170,7 @@ async def _read_bounded_body(
                     raise VoicevoxHttpError()
                 break
             if size > max_bytes - len(chunks):
-                raise VoicevoxHttpError()
+                raise VoicevoxResponseTooLarge()
             chunks.extend(await reader.readexactly(size))
             if await reader.readexactly(2) != b"\r\n":
                 raise VoicevoxHttpError()
@@ -171,7 +179,7 @@ async def _read_bounded_body(
             raise VoicevoxHttpError()
         count = int(length)
         if count > max_bytes:
-            raise VoicevoxHttpError()
+            raise VoicevoxResponseTooLarge()
         chunks.extend(await reader.readexactly(count))
     else:
         while True:
@@ -179,7 +187,7 @@ async def _read_bounded_body(
             if not part:
                 break
             if len(part) > max_bytes - len(chunks):
-                raise VoicevoxHttpError()
+                raise VoicevoxResponseTooLarge()
             chunks.extend(part)
     if not chunks:
         raise VoicevoxHttpError()
@@ -293,6 +301,8 @@ class VoicevoxLoopbackHttpApi:
                 return response
         except asyncio.CancelledError:
             raise
+        except VoicevoxResponseTooLarge:
+            raise VoicevoxResponseTooLarge() from None
         except Exception:  # noqa: BLE001 - native URL/body/error redaction
             raise VoicevoxHttpError() from None
         finally:
@@ -350,12 +360,16 @@ class VoicevoxLoopbackHttpApi:
             target = "/audio_query?" + urlencode({"text": text, "speaker": speaker})
         except (UnicodeError, ValueError, TypeError):
             raise VoicevoxHttpError() from None
-        data = await self._request(
-            "POST",
-            target,
-            max_bytes=adapter.max_query_bytes,
-            media_type=_JSON_TYPE,
-        )
+        try:
+            data = await self._request(
+                "POST",
+                target,
+                max_bytes=adapter.max_query_bytes,
+                media_type=_JSON_TYPE,
+            )
+        except VoicevoxResponseTooLarge:
+            # A stable, precise error instead of the generic engine_unavailable.
+            raise VoicevoxQueryTooLargeError() from None
         return _decoded_json(data)
 
     async def synthesis(self, *, query: dict, speaker: int) -> bytes:

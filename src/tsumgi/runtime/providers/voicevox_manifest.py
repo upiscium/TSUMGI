@@ -21,7 +21,11 @@ from ..contracts import (
     ResidencyPolicy, RuntimeCompatibility, RuntimeCompatibilityContext, RuntimeProviderInfo,
     RuntimeSetupIntent,
 )
-from .voicevox import VOICEVOX_PROVIDER_ID, VoicevoxAdapterConfig, VoicevoxVoicePin
+from .voicevox import (
+    DEFAULT_QUERY_BYTES, MAX_QUERY_ITEMS, MAX_QUERY_NODES, QUERY_BYTES_PER_TEXT_BYTE,
+    QUERY_ITEMS_PER_TEXT_BYTE, QUERY_NODES_PER_TEXT_BYTE, VOICEVOX_PROVIDER_ID,
+    VoicevoxAdapterConfig, VoicevoxVoicePin,
+)
 from .voicevox_http import VoicevoxHttpConfig, VoicevoxLoopbackHttpApi
 from .voicevox_linux_process import LinuxVoicevoxOwnedProcessControl, VoicevoxLinuxLaunchSpec
 from .voicevox_managed import VoicevoxOwnedManagedRuntime, VoicevoxOwnedRuntimeSpec
@@ -41,11 +45,21 @@ _SEMANTIC = audio_semantic_revision("voicevox", (_VOICE,))
 _DEMAND = ExecutionDemand(ModelDemand(_MODEL, "vvm", ModelTopology.DENSE),
                           ResidencyPolicy.CPU_GPU_HYBRID, GPUTopology.NONE)
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
-_INPUT_BYTES = 8192
+# The declared input limit is a round number proven to fit the adapter's query caps
+# for the worst measured text class (#308 D2): no input the Gateway accepts can be
+# refused as invalid_query/query_exceeded. The request line (3 URL bytes per UTF-8
+# byte, at most 3 KiB here) also stays far below the 16 KiB HTTP line cap.
+_INPUT_BYTES = 1024
 
 
 def _invalid() -> ValueError:
     return ValueError("VOICEVOX manifest configuration is invalid")
+
+
+if (_INPUT_BYTES * QUERY_NODES_PER_TEXT_BYTE > MAX_QUERY_NODES
+        or _INPUT_BYTES * QUERY_ITEMS_PER_TEXT_BYTE > MAX_QUERY_ITEMS
+        or _INPUT_BYTES * QUERY_BYTES_PER_TEXT_BYTE > DEFAULT_QUERY_BYTES):
+    raise _invalid()
 
 
 def _absolute_path(value: object) -> bool:
@@ -148,7 +162,7 @@ class VoicevoxProvider:
             raise _invalid()
         adapter = VoicevoxAdapterConfig(
             _VERSION, EXECUTABLE_SHA256, serving.deployment.adapter_artifact_sha256, MODEL_SHA256,
-            _SEMANTIC, (_PIN,), max_text_bytes=_INPUT_BYTES,
+            _SEMANTIC, (_PIN,), max_text_bytes=_INPUT_BYTES, max_query_bytes=DEFAULT_QUERY_BYTES,
         )
         endpoint = f"http://127.0.0.1:{cfg.port}"
         spec = VoicevoxOwnedRuntimeSpec(

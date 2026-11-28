@@ -329,13 +329,12 @@ async def test_exponentially_shared_audio_query_structure_is_bounded_before_enco
     ex = VoicevoxExecutor(config=config(), api=api)
     with pytest.raises(JobExecutionError) as caught:
         await ex.execute_audio(job(), media)
-    assert caught.value.code == "invalid_query"
+    assert caught.value.code == "query_exceeded"  # a size cap, not a malformed answer
     assert not media.calls
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("malformed", [
-    {"accent_phrases": ["x" * 3000]},
     {"accent_phrases": [], "untrusted": b"not-json"},
     {"accent_phrases": [], "untrusted": {0: "bad non-string key"}},
 ])

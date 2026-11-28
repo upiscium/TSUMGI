@@ -29,6 +29,23 @@ _SHA = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 _MAX_WAV = 16 * 1024 * 1024
+
+# Caps on the decoded /audio_query answer (#308 D2). They are derived from
+# measurements of the real engine 0.26.2 (docs/validation/audio-tts-real-engines.md),
+# not guessed: the worst sustained cost per UTF-8 input byte over the text classes
+# tried (kanji-dense, kana, punctuation-heavy, long vowels, digits/latin/symbols)
+# was 30.5 JSON nodes, 316 JSON bytes and 1.81 items in the longest list (the moras
+# of one accent phrase), at depth 5. The design costs below round those up; every
+# cap stays bounded (a synchronous walk of at most MAX_QUERY_NODES nodes runs on the
+# Worker event loop, a few tens of milliseconds) and the manifest proves at import
+# time that its declared input limit times the design cost fits each cap.
+QUERY_NODES_PER_TEXT_BYTE = 32
+QUERY_BYTES_PER_TEXT_BYTE = 320
+QUERY_ITEMS_PER_TEXT_BYTE = 2
+MAX_QUERY_NODES = 64 * 1024
+MAX_QUERY_ITEMS = 4096
+MAX_QUERY_BYTES = 1024 * 1024
+DEFAULT_QUERY_BYTES = 512 * 1024
 _ERRORS = {
     "unsupported_capability": "VOICEVOX supports audio synthesis only",
     "media_required": "Audio synthesis requires attempt-scoped media",
@@ -42,10 +59,19 @@ _ERRORS = {
     "voice_unavailable": "VOICEVOX reviewed voice is unavailable",
     "synthesis_timeout": "VOICEVOX synthesis timed out",
     "invalid_query": "VOICEVOX engine query is invalid",
+    "query_exceeded": "VOICEVOX engine query exceeds the configured limit",
     "invalid_output": "VOICEVOX audio output is invalid",
     "output_exceeded": "VOICEVOX audio output exceeds the configured limit",
     "stage_failed": "VOICEVOX audio output staging failed",
 }
+
+
+class VoicevoxQueryTooLarge(Exception):
+    """The engine's /audio_query answer exceeded the byte cap while being read.
+
+    Raised by a transport (a subclass in voicevox_http) so the executor can report
+    the stable ``query_exceeded`` code instead of the generic ``engine_unavailable``.
+    """
 
 
 def _error(code: str) -> JobExecutionError:
@@ -107,8 +133,8 @@ class VoicevoxAdapterConfig:
     model_artifact_sha256: str
     semantic_revision: str
     voices: tuple[VoicevoxVoicePin, ...]
-    max_text_bytes: int = 8192
-    max_query_bytes: int = 256 * 1024
+    max_text_bytes: int = 1024
+    max_query_bytes: int = DEFAULT_QUERY_BYTES
     max_output_bytes: int = _MAX_WAV
     max_duration_seconds: float = 120.0
     synthesis_timeout_seconds: float = 60.0
@@ -128,7 +154,7 @@ class VoicevoxAdapterConfig:
             or len({(x.speaker_uuid, x.style_id) for x in self.voices}) != len(self.voices)
             or any(type(x) is not int or not a <= x <= b for x, a, b in (
                 (self.max_text_bytes, 1, 8192),
-                (self.max_query_bytes, 64, 256 * 1024),
+                (self.max_query_bytes, 64, MAX_QUERY_BYTES),
                 (self.max_output_bytes, 46, _MAX_WAV),
             ))
             or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= m
@@ -190,8 +216,15 @@ def _review_speakers(value: object, voice: VoicevoxVoicePin) -> bool:
     return matches == 1 and selectors == 1
 
 
-def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> dict:
+def _validate_query(
+    value: object, max_bytes: int, *,
+    max_nodes: int = MAX_QUERY_NODES, max_items: int = MAX_QUERY_ITEMS,
+) -> dict:
     """Reject exponential/shared JSON expansion before bounded serialization.
+
+    A well-formed answer above a size cap fails with ``query_exceeded``; a
+    malformed one (wrong type, depth, cycle, non-finite number) with
+    ``invalid_query``.
 
     The injected source API is trusted to cap HTTP bytes separately, but a
     malformed or pathological decoded object must not cause an unbounded
@@ -205,14 +238,16 @@ def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> 
     def check(item: object, depth: int) -> None:
         nonlocal remaining
         remaining -= 1
-        if remaining < 0 or depth > 10:
+        if remaining < 0:
+            raise _error("query_exceeded")
+        if depth > 10:
             raise _error("invalid_query")
         if type(item) is str:
             if len(item) > max_bytes:
-                raise _error("invalid_query")
+                raise _error("query_exceeded")
             try:
                 if len(item.encode("utf-8")) > max_bytes:
-                    raise _error("invalid_query")
+                    raise _error("query_exceeded")
             except UnicodeEncodeError:
                 raise _error("invalid_query") from None
             return
@@ -228,7 +263,9 @@ def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> 
             return
         if type(item) not in (dict, list):
             raise _error("invalid_query")
-        if len(item) > 256 or id(item) in ancestors:
+        if len(item) > max_items:
+            raise _error("query_exceeded")
+        if id(item) in ancestors:
             raise _error("invalid_query")
         ancestors.add(id(item))
         try:
@@ -254,7 +291,7 @@ def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> 
         ).iterencode(value):
             counted += len(chunk.encode("utf-8"))
             if counted > max_bytes:
-                raise _error("invalid_query")
+                raise _error("query_exceeded")
     except (TypeError, ValueError, UnicodeError, RecursionError):
         raise _error("invalid_query") from None
     if counted < 2:
@@ -363,6 +400,8 @@ class VoicevoxExecutor(AudioJobExecutor):
             return await getattr(self._api, method)(**kwargs)
         except asyncio.CancelledError:
             raise
+        except VoicevoxQueryTooLarge:
+            raise _error("query_exceeded") from None
         except Exception:
             # An injected engine can raise JobExecutionError(retryable=True)
             # with raw source text. Never forward it to the Job result.

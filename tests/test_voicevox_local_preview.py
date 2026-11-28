@@ -254,18 +254,19 @@ def post(user, body, headers=None):
 
 @pytest.mark.asyncio
 async def test_a_realistic_audio_query_is_accepted_not_a_503():
-    """About 300 moras (13 nodes each): over the Worker adapter's 2048-node budget."""
+    """About 300 moras (13 nodes each): over the Worker adapter's former 2048-node budget."""
     async with fake_engine(mode="large_query") as (engine, endpoint):
         app = create_local_voicevox_preview_app(config(endpoint))
         async with client(app) as user:
             response = await user.post("/preview/audio/speech", json={"input": "コ" * 300}, headers=auth())
         assert response.status_code == 200 and response.content == WAV
-    # and that is why the preview passes its own budget
+    # The adapter's budget was raised from 2048 nodes (#308 D2); the old one refused it.
     mora = {"a": 1, "b": 2, "c": 3, "d": 4, "e": 5, "f": 6}
     big = {"accent_phrases": [{"moras": [dict(mora) for _ in range(10)]} for _ in range(30)]}
     with pytest.raises(JobExecutionError) as refused:
-        _validate_query(big, 256 * 1024)  # the adapter's default budget refuses it
-    assert refused.value.code == "invalid_query"
+        _validate_query(big, 256 * 1024, max_nodes=2048)
+    assert refused.value.code == "query_exceeded"
+    assert _validate_query(big, 256 * 1024) is big
     assert _validate_query(big, 256 * 1024, max_nodes=16384) is big
 
 
@@ -274,7 +275,7 @@ async def test_the_query_budget_is_still_bounded():
     huge = {"accent_phrases": [{"moras": [{"a": 1}] * 250} for _ in range(250)]}  # about 190k nodes
     with pytest.raises(JobExecutionError) as refused:
         _validate_query(huge, 256 * 1024, max_nodes=16384)
-    assert refused.value.code == "invalid_query"
+    assert refused.value.code == "query_exceeded"
 
 
 @pytest.mark.asyncio
