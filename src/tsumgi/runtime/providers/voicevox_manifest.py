@@ -92,7 +92,7 @@ def _installed_adapter_digest() -> str:
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class VoicevoxProviderConfig:
     engine_root: str
-    private_home: str
+    private_home: str  # dedicated 0700 PARENT; each start makes a fresh run-<hex> HOME in it
     port: int
     archive_sha256: str
     rights_review_sha256: str
@@ -172,8 +172,12 @@ class VoicevoxProvider:
             approved_voice_aliases=frozenset({_PIN.alias}),
             voice_rights_review_sha256=cfg.rights_review_sha256, startup_timeout_seconds=120,
         )
+        # --disable_mutable_api (#308 D5): the engine refuses its 8 state-changing
+        # endpoints (settings, user dictionary, presets) with 403; synthesis, /version,
+        # /speakers and every GET stay available. It is part of the launch identity.
         process = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=VoicevoxLinuxLaunchSpec(
-            spec.executable_path, ("--host", "127.0.0.1", "--port", str(cfg.port)),
+            spec.executable_path,
+            ("--host", "127.0.0.1", "--port", str(cfg.port), "--disable_mutable_api"),
             private_home=cfg.private_home,
         ))
         return VoicevoxOwnedManagedRuntime(config=spec, process=process, engine=VoicevoxLoopbackHttpApi(

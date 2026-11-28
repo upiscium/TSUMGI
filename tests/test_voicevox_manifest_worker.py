@@ -395,3 +395,28 @@ async def test_standard_worker_registration_ack_and_epoch_readback(tmp_path, mon
         assert replies == [201] and not repo.list_jobs()
     finally:
         await _cancel_worker(task)
+
+
+def test_managed_launch_argv_disables_the_mutable_engine_api(tmp_path, monkeypatch):
+    """#308 D5: the pinned engine is started loopback-only with its mutable API off."""
+    import os
+    from tsumgi.contracts import ResourceShape, WorkerSpec
+    from tsumgi.runtime.contracts import RuntimeCompatibilityContext
+
+    captured = {}
+    monkeypatch.setattr(voicevox_manifest, "LinuxVoicevoxOwnedProcessControl",
+                        lambda **kw: captured.update(kw) or FakeProcess())
+    monkeypatch.setattr(voicevox_manifest.os, "geteuid", lambda: 1000)
+    cfg = voicevox_manifest.VoicevoxProviderConfig(
+        enabled=True, engine_root=str(tmp_path / "engine"),
+        private_home=str(tmp_path / "private"), port=12345,
+        archive_sha256=ARCHIVE, rights_review_sha256=RIGHTS, validation_evidence_sha256=EVIDENCE)
+    worker = WorkerSpec("vv-cpu-worker", "cpu", ResourceShape(),
+                        capabilities=frozenset({"audio.synthesize"}))
+    context = RuntimeCompatibilityContext(
+        worker=worker, host=RuntimeHostFacts(cpu_count=4, host_ram_mb=8192, architecture="x86_64"),
+        demand=voicevox_manifest._DEMAND)
+    voicevox_manifest.VoicevoxProvider(cfg).create_manifest_runtime(context, cfg.serving_declaration())
+    assert captured["launch_spec"].fixed_args == (
+        "--host", "127.0.0.1", "--port", "12345", "--disable_mutable_api")
+    assert captured["launch_spec"].private_home == cfg.private_home
