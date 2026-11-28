@@ -3,19 +3,31 @@
 Uses Linux /proc for exact PID start-time, UID, executable inode and socket-FD
 correlation; no cgroup/pidfd/process sandbox, model-load attestation, logs
 certificate, external process kill, RuntimeProvider registration or deployment.
+
+Private HOME (#308 D3/D4, mirrors faster_whisper_process.py): ``private_home``
+is a DEDICATED PARENT directory, not the child's HOME. The engine writes state
+under HOME on every start, so each start creates a fresh ``run-<32 hex>`` 0700
+directory inside it, used as the child's HOME, and removes it after the child is
+reaped. Stale ``run-*`` directories of a crashed earlier instance are swept at
+the next start unless a live instance holds an exclusive flock on them, and a
+leftover never blocks a start. One Worker per ``private_home``. A refusal before
+any process exists raises VoicevoxLaunchRefusedError and leaves nothing to clean up.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -25,6 +37,8 @@ from .voicevox_managed import (
 
 _PIN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _MAX_FILE = 16 * 1024 * 1024 * 1024
+RUN_DIR = re.compile(r"run-[0-9a-f]{32}\Z")
+MAX_RUN_DIRS = 16
 
 
 class VoicevoxOwnedProcessError(RuntimeError):
@@ -121,31 +135,109 @@ class VoicevoxLinuxLaunchSpec:
             raise ValueError("VOICEVOX owned process launch configuration is invalid")
 
 
-def _launch_environment(spec: VoicevoxLinuxLaunchSpec) -> dict[str, str]:
-    env = {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
-    if spec.private_home is None:
-        return env
-    home = Path(spec.private_home)
+def _check_home_parent(home: Path) -> list[Path]:
+    """Validate the dedicated parent chain; return its run directories.
+
+    Strict as before: every component a real directory (no symlink), owned by
+    root or us, not group/world-writable (except sticky root /tmp), the parent
+    itself owned by us with mode 0700. Anything but our own ``run-<hex>``
+    directories inside the parent is refused, never touched or erased.
+    """
+    for path in (*reversed(home.parents), home):
+        info = path.lstat()
+        mode = stat.S_IMODE(info.st_mode)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()):
+            _fail()
+        if mode & 0o022 and not (str(path) in ("/tmp", "/var/tmp")
+                                  and info.st_uid == 0 and mode & stat.S_ISVTX):
+            _fail()
+        if path == home and (info.st_uid != os.geteuid() or mode != 0o700):
+            _fail()
+    runs = []
+    with os.scandir(home) as entries:
+        for entry in entries:
+            info = entry.stat(follow_symlinks=False)
+            if (not RUN_DIR.fullmatch(entry.name) or not entry.is_dir(follow_symlinks=False)
+                    or info.st_uid != os.geteuid()):
+                _fail()
+            runs.append(Path(entry.path))
+    return runs
+
+
+def _force_rmtree(path: Path) -> None:
+    """Best effort removal of one run directory; never raises, never follows links."""
+    def fix(func, p, _exc):
+        try:
+            parent = os.path.dirname(p)
+            if not os.path.islink(parent):
+                os.chmod(parent, 0o700)
+            if not os.path.islink(p):
+                os.chmod(p, 0o700)
+            func(p)
+        except OSError:
+            pass
     try:
-        for path in (*reversed(home.parents), home):
-            info = path.lstat()
-            mode = stat.S_IMODE(info.st_mode)
-            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid()):
-                _fail()
-            if mode & 0o022 and not (str(path) in ("/tmp", "/var/tmp")
-                                      and info.st_uid == 0 and mode & stat.S_ISVTX):
-                _fail()
-            if path == home and (info.st_uid != os.geteuid() or mode != 0o700):
-                _fail()
-        # Do not load old engine settings, third-party voice libraries or a
-        # service account's regular HOME. Rotation is explicit; never erase it.
-        with os.scandir(home) as entries:
-            if next(entries, None) is not None:
-                _fail()
+        shutil.rmtree(path, onexc=fix)
+    except OSError:
+        pass
+
+
+def _prepare_run_home(home_parent: str) -> tuple[Path, int]:
+    """Sweep dead run directories, create and lock this start's fresh HOME.
+
+    Only directories whose flock can be taken (no live owner) are swept. A dead
+    leftover that cannot be removed never blocks a start and does not count; only
+    LIVE run directories count against MAX_RUN_DIRS. Returns (run dir, lock fd).
+    """
+    try:
+        parent = Path(home_parent)
+        live = 0
+        for stale in _check_home_parent(parent):
+            try:
+                fd = os.open(stale, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                os.close(fd)
+                live += 1
+                continue  # live owner
+            try:
+                _force_rmtree(stale)
+            finally:
+                os.close(fd)
+        if live >= MAX_RUN_DIRS:
+            _fail()
+        run = parent / ("run-" + uuid.uuid4().hex)
+        os.mkdir(run, 0o700)
+        try:
+            fd = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            _force_rmtree(run)
+            raise
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            _force_rmtree(run)
+            raise
+        return run, fd
     except OSError:
         raise VoicevoxOwnedProcessError() from None
-    env["HOME"] = str(home)
-    return env
+
+
+def _discard_prepared(task: "asyncio.Future[tuple[Path, int]]") -> None:
+    """A cancelled launch must not leak a run directory its thread still created."""
+    if task.cancelled() or task.exception() is not None:
+        return
+    run, fd = task.result()
+    _force_rmtree(run)
+    os.close(fd)
+
+
+def _base_environment() -> dict[str, str]:
+    return {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
 
 
 def _verified_file(path: str, expected: str) -> tuple[int, int, int, int]:
@@ -362,6 +454,9 @@ class LinuxVoicevoxOwnedProcessControl:
         self._model_identity: tuple[int, int, int, int] | None = None
         self._aux_identity: tuple[int, int, int, int] | None = None
         self._start_ticks: int | None = None
+        # This start's fresh HOME and the flock fd that marks it live.
+        self._run_dir: Path | None = None
+        self._run_lock: int | None = None
         self._lock = asyncio.Lock()
         # Once a spawn is cancelled, never admit another child from this
         # controller. A late subprocess result is reaped by the same loop.
@@ -522,8 +617,20 @@ class LinuxVoicevoxOwnedProcessControl:
                     self._check_before_launch, config, port
                 )
                 exe_identity, model_identity, aux_identity = artifacts
-                child_env = await asyncio.to_thread(_launch_environment, self._launch_spec)
+                child_env = _base_environment()
+                if self._launch_spec.private_home is not None:
+                    prepare = asyncio.ensure_future(
+                        asyncio.to_thread(_prepare_run_home, self._launch_spec.private_home)
+                    )
+                    try:
+                        run_dir, run_lock = await asyncio.shield(prepare)
+                    except asyncio.CancelledError:
+                        prepare.add_done_callback(_discard_prepared)
+                        raise
+                    self._run_dir, self._run_lock = run_dir, run_lock
+                    child_env["HOME"] = str(run_dir)
             except Exception:  # noqa: BLE001 - fixed error only
+                self._remove_run_dir()
                 raise VoicevoxLaunchRefusedError() from None
             try:
                 spawn = asyncio.create_task(
@@ -643,7 +750,21 @@ class LinuxVoicevoxOwnedProcessControl:
             raise VoicevoxOwnedProcessError() from None
         self._clear_owned()
 
+    def _remove_run_dir(self) -> None:
+        """Remove this start's HOME once its child is reaped. Best effort: a
+        leftover is swept at the next start and never makes shutdown uncertain."""
+        run, self._run_dir = self._run_dir, None
+        lock, self._run_lock = self._run_lock, None
+        if run is not None:
+            _force_rmtree(run)
+        if lock is not None:
+            try:
+                os.close(lock)
+            except OSError:
+                pass
+
     def _clear_owned(self) -> None:
+        self._remove_run_dir()
         self._verified_nonce = self._nonce
         self._proc = None
         self._nonce = None

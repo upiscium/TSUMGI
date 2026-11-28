@@ -6,6 +6,7 @@ import asyncio
 import os
 import signal
 import socket
+import stat
 import sys
 import threading
 from dataclasses import replace
@@ -20,7 +21,6 @@ from tsumgi.runtime.providers.voicevox_linux_process import (
     LinuxVoicevoxOwnedProcessControl,
     VoicevoxLinuxLaunchSpec,
     VoicevoxOwnedProcessError,
-    _launch_environment,
 )
 from tsumgi.runtime.providers.voicevox_managed import (
     VoicevoxOwnedManagedRuntime,
@@ -102,13 +102,27 @@ async def ready(controller: LinuxVoicevoxOwnedProcessControl, *, seconds=3.0):
             await asyncio.sleep(0.025)
 
 
-@pytest.mark.parametrize("mode", ["valid", "absent", "shared", "symlink", "nonempty", "unsafe_parent"])
-def test_manifest_private_home_fail_closed_without_reusing_or_erasing_state(tmp_path, monkeypatch, mode):
+RUN_PREFIX = "run-"
+
+
+def _parent(tmp_path):
     parent = tmp_path / "parent"
     parent.mkdir(mode=0o700)
-    home = parent / "home"
-    if mode != "absent":
-        home.mkdir(mode=0o700)
+    home = parent / "home"  # the dedicated PARENT directory (#308 D4)
+    home.mkdir(mode=0o700)
+    return parent, home
+
+
+@pytest.mark.parametrize("mode", ["valid", "absent", "shared", "symlink", "foreign_file",
+                                  "foreign_dir", "run_symlink", "unsafe_parent"])
+def test_manifest_private_home_parent_fail_closed_without_erasing_state(tmp_path, monkeypatch, mode):
+    from tsumgi.runtime.providers.voicevox_linux_process import (
+        RUN_DIR, _base_environment, _prepare_run_home,
+    )
+
+    parent, home = _parent(tmp_path)
+    if mode == "absent":
+        home.rmdir()
     if mode == "shared":
         home.chmod(0o755)
     if mode == "unsafe_parent":
@@ -117,37 +131,143 @@ def test_manifest_private_home_fail_closed_without_reusing_or_erasing_state(tmp_
         link = parent / "link"
         link.symlink_to(home, target_is_directory=True)
         home = link
-    if mode == "nonempty":
+    if mode == "foreign_file":
         (home / "prior-state").write_text("keep")
+    if mode == "foreign_dir":
+        (home / "run-not-hex").mkdir()
+        (home / "run-not-hex" / "keep").write_text("keep")
+    if mode == "run_symlink":
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("keep")
+        (home / ("run-" + "a" * 32)).symlink_to(outside, target_is_directory=True)
     monkeypatch.setenv("HOME", "/unrelated-home")
     monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "never-inherit-me")
-    plain = VoicevoxLinuxLaunchSpec("/opt/engine/run", ())
-    assert _launch_environment(plain) == {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
-    configured = replace(plain, private_home=str(home))
+    assert _base_environment() == {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
     if mode == "valid":
-        assert _launch_environment(configured) == {**_launch_environment(plain), "HOME": str(home)}
+        run, fd = _prepare_run_home(str(home))
+        try:
+            assert run.parent == home and RUN_DIR.fullmatch(run.name)
+            assert stat.S_IMODE(run.lstat().st_mode) == 0o700 and list(run.iterdir()) == []
+        finally:
+            os.close(fd)
     else:
         with pytest.raises(VoicevoxOwnedProcessError):
-            _launch_environment(configured)
-    if mode == "nonempty":
+            _prepare_run_home(str(home))
+        if mode not in ("absent", "symlink"):  # nothing was swept, created or erased
+            expected = {"valid": [], "shared": [], "unsafe_parent": [],
+                        "foreign_file": ["prior-state"], "foreign_dir": ["run-not-hex"],
+                        "run_symlink": ["run-" + "a" * 32]}[mode]
+            assert sorted(p.name for p in home.iterdir()) == expected
+    if mode == "foreign_file":
         assert (home / "prior-state").read_text() == "keep"
+    if mode == "foreign_dir":
+        assert (home / "run-not-hex" / "keep").read_text() == "keep"
+    if mode == "run_symlink":
+        assert (tmp_path / "outside" / "keep").read_text() == "keep"
 
 
-async def test_preprovisioned_home_reaches_only_owned_synthetic_child(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    code = ("import os\n"
-            f"assert os.environ['HOME'] == {str(home)!r}\n"
-            "assert 'TSUMGI_WORKER_TOKEN' not in os.environ\n" + RUNNER)
-    spec, launch, _, _ = setup(tmp_path, runner_code=code)
-    controller = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=replace(launch, private_home=str(home)))
-    monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "never-inherit-me")
-    nonce = "11111111-1111-4111-8111-111111111111"
+def test_run_dir_sweep_only_dead_instances_and_leftovers_never_block(tmp_path, monkeypatch):
+    import tsumgi.runtime.providers.voicevox_linux_process as module
+
+    _parent_dir, home = _parent(tmp_path)
+    first, first_fd = module._prepare_run_home(str(home))  # a LIVE instance holds its flock
+    (first / "state").write_text("live")
+    dead = home / ("run-" + "b" * 32)
+    dead.mkdir(mode=0o700)
+    (dead / "sub").mkdir()
+    (dead / "sub" / "state").write_text("stale")
+    (dead / "sub").chmod(0o500)  # a crashed engine can leave read-only trees
+    second, second_fd = module._prepare_run_home(str(home))
     try:
+        assert not dead.exists()                       # stale, unlocked: swept
+        assert (first / "state").read_text() == "live"  # live: kept
+        assert second != first
+    finally:
+        os.close(second_fd)
+        os.close(first_fd)
+    # A leftover that cannot be removed never blocks a start.
+    monkeypatch.setattr(module, "_force_rmtree", lambda _p: None)
+    stuck, stuck_fd = module._prepare_run_home(str(home))
+    os.close(stuck_fd)
+    assert first.exists() and second.exists() and stuck.exists()
+
+
+def test_live_run_dirs_are_capped(tmp_path):
+    import tsumgi.runtime.providers.voicevox_linux_process as module
+
+    _parent_dir, home = _parent(tmp_path)
+    held = [module._prepare_run_home(str(home)) for _ in range(module.MAX_RUN_DIRS)]
+    try:
+        with pytest.raises(VoicevoxOwnedProcessError):
+            module._prepare_run_home(str(home))
+    finally:
+        for _run, fd in held:
+            os.close(fd)
+
+
+def _home_runner(parent):
+    return ("import os, sys\n"
+            "home = os.environ['HOME']\n"
+            f"assert os.path.dirname(home) == {str(parent)!r}, home\n"
+            "assert os.path.basename(home).startswith('run-') and os.getcwd() == '/'\n"
+            "assert 'TSUMGI_WORKER_TOKEN' not in os.environ\n"
+            "os.makedirs(home + '/.local/share/voicevox-engine')  # engine state, every start\n"
+            "open(home + '/.local/share/voicevox-engine/presets.yaml', 'w').write('x')\n" + RUNNER)
+
+
+async def test_each_start_gets_a_fresh_home_removed_after_reap(tmp_path, monkeypatch):
+    _parent_dir, home = _parent(tmp_path)
+    spec, launch, _, _ = setup(tmp_path, runner_code=_home_runner(home))
+    controller = LinuxVoicevoxOwnedProcessControl(
+        config=spec, launch_spec=replace(launch, private_home=str(home)))
+    monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "never-inherit-me")
+    seen = []
+    for index in range(3):
+        nonce = f"4444444{index}-4444-4444-8444-444444444444"
         await controller.launch(config=spec, nonce=nonce)
         assert (await ready(controller)).launch_nonce == nonce
+        runs = list(home.iterdir())
+        assert len(runs) == 1 and runs[0] == controller._run_dir
+        seen.append(runs[0].name)
+        for _ in range(200):
+            if (runs[0] / ".local/share/voicevox-engine/presets.yaml").exists():
+                break
+            await asyncio.sleep(0.01)
+        assert (runs[0] / ".local/share/voicevox-engine/presets.yaml").exists()
+        await controller.stop_owned(nonce=nonce)
+        assert list(home.iterdir()) == [] and controller._run_dir is None
+        controller._aborted = False  # a stopped controller is single-use in the runtime; reuse here
+    assert len(set(seen)) == 3
+
+
+async def test_crashed_instance_leftovers_do_not_block_the_next_start(tmp_path):
+    _parent_dir, home = _parent(tmp_path)
+    leftover = home / ("run-" + "c" * 32)
+    leftover.mkdir(mode=0o700)
+    (leftover / ".local").mkdir()
+    spec, launch, _, _ = setup(tmp_path, runner_code=_home_runner(home))
+    controller = LinuxVoicevoxOwnedProcessControl(
+        config=spec, launch_spec=replace(launch, private_home=str(home)))
+    nonce = "55555555-5555-4555-8555-555555555555"
+    await controller.launch(config=spec, nonce=nonce)
+    try:
+        assert (await ready(controller)).launch_nonce == nonce
+        assert not leftover.exists()
     finally:
         await controller.stop_owned(nonce=nonce)
+    assert list(home.iterdir()) == []
+
+
+async def test_refused_launch_leaves_no_run_directory(tmp_path):
+    _parent_dir, home = _parent(tmp_path)
+    spec, launch, runner, _ = setup(tmp_path)
+    controller = LinuxVoicevoxOwnedProcessControl(
+        config=spec, launch_spec=replace(launch, private_home=str(home)))
+    runner.write_text(runner.read_text() + "# drift\n")
+    with pytest.raises(VoicevoxOwnedProcessError):
+        await controller.launch(config=spec, nonce="66666666-6666-4666-8666-666666666666")
+    assert list(home.iterdir()) == []
 
 
 @pytest.mark.asyncio
