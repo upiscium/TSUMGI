@@ -141,3 +141,42 @@ existing chat/embedding/decision and serving contract tests, using the existing
 project harness. No network install, database, runtime, GPU, production or real
 voice/audio data is required. Test commands/results and frozen file/diff SHA256
 evidence are supplied in the execution report, not claimed as E2E evidence.
+
+## Status classes confirmed intended (#318 follow-up)
+
+The real-audio run (`docs/validation/audio-e2e-181.md`) listed three status
+classes that differed from the tester's expectation. They were re-checked against
+the ingress code and its tests and are **intended; no code was changed**:
+
+* **Over-length TTS input is 413, not 400,** for every profile. The per-profile
+  `input_bytes` cap is a size bound (`_bound` in `audio_ingress.py`), and
+  "oversized data 413" is the rule above. JVNV (256 bytes) answers the same as
+  VOICEVOX (16,384 bytes).
+* **A multipart request with no `boundary` parameter is 415 `unsupported_media_type`.**
+  The `Content-Type` is not an acceptable media type, which is decided before the
+  body is read (`test_multipart_mime_and_boundary_rejected_before_receive`).
+  A well-formed multipart body whose `file` part is absent is **400
+  `invalid_multipart`**. The run does not record the exact request that produced 415
+  for "missing file"; a case with a well-formed body and no `file` part could not
+  reproduce it.
+
+A client should treat 413 as "shorten or shrink the input" and 415 as "fix the
+`Content-Type` or the file encoding", not as an invalid-field error.
+
+## Job `error` column and `job_events` carry no request text (#318 follow-up)
+
+Checked in code, not on a live stack. The Worker (`worker/runtime.py`) writes
+`error = {"type", "code", "message"}` for a `JobExecutionError` and a fixed
+`AudioExecutorError` message for any other exception of an audio Job. The shipped
+audio adapters (`voicevox.py`, `style_bert_vits2.py`, `faster_whisper.py`,
+`parakeet.py`) build `JobExecutionError` only from fixed code and message tables,
+never from the input text, transcript or an engine reply. Audio executors are not
+streaming, so no `job_events` rows are produced for audio Jobs. Therefore the TTS
+input and the STT transcript persist only in `jobs.payload` / `jobs.result`, which
+the #318 G7 retention already purges.
+
+Limit of this check: it covers the shipped adapters. A future or injected audio
+executor that puts text into a `JobExecutionError` message, or that publishes
+events, would write it to those columns, and `fail_job` stores whatever dict it is
+given. The retention purge does not touch them. Such an executor needs its own
+review.
