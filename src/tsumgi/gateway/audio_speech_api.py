@@ -44,8 +44,19 @@ class AudioSpeechLimits:
     # Seconds advertised in Retry-After on 429 responses (load shedding, G4).
     # A constant of this policy; never derived from Job or request content.
     retry_after_seconds: int = 2
+    # Bounded wait for a free slot instead of an immediate 429 (G4, opt-in).
+    # 0 keeps load shedding. A waiting request still ends at request_timeout_seconds,
+    # and at most max_admission_waiters requests wait; the rest get 429 at once.
+    admission_wait_seconds: float = 0
+    max_admission_waiters: int = 16
 
     def __post_init__(self) -> None:
+        if (type(self.admission_wait_seconds) not in (int, float)
+                or not math.isfinite(self.admission_wait_seconds)
+                or not 0 <= self.admission_wait_seconds <= 120
+                or type(self.max_admission_waiters) is not int
+                or not 0 <= self.max_admission_waiters <= 1024):
+            raise ValueError("invalid speech admission wait")
         if (type(self.retry_after_seconds) is not int
                 or not 1 <= self.retry_after_seconds <= 30):
             raise ValueError("invalid speech retry-after")
@@ -75,6 +86,7 @@ class AudioSpeechService:
         self.channel = channel
         self.limits = limits
         self.in_flight = 0
+        self._waiters = 0
         self.unresolved_outcomes = 0
         self.operations: set[asyncio.Task] = set()
 
@@ -126,6 +138,41 @@ class AudioSpeechService:
         # Absence after a lost COMMIT acknowledgement is not rollback evidence.
         self.unresolved_outcomes += 1
 
+    async def _submit_waiting(
+        self, submission: JobSubmission, abort: asyncio.Event, stop: float,
+    ):
+        """submit_job, retrying an overloaded admission for admission_wait_seconds.
+
+        An overloaded submission inserts no Job (idempotency is resolved first and
+        the overload check precedes the INSERT), so retrying the same submission is
+        safe. Waiters are bounded and polled, not FIFO. Every other error, and
+        overload once the wait is spent, propagates unchanged.
+        """
+        loop = asyncio.get_running_loop()
+        wait_until = min(stop, loop.time() + self.limits.admission_wait_seconds)
+        waiting = False
+        try:
+            while True:
+                try:
+                    return await asyncio.to_thread(
+                        self.repository.submit_job, submission,
+                        admission_deadline_at=submission.deadline_at,
+                    )
+                except OverloadedError:
+                    if abort.is_set() or loop.time() >= wait_until:
+                        raise
+                    if not waiting:
+                        if self._waiters >= self.limits.max_admission_waiters:
+                            raise
+                        self._waiters += 1
+                        waiting = True
+                await asyncio.sleep(
+                    min(_ADMISSION_RETRY_SECONDS, max(0.0, wait_until - loop.time()))
+                )
+        finally:
+            if waiting:
+                self._waiters -= 1
+
     async def _execute(self, submission: JobSubmission, abort: asyncio.Event, stop: float) -> bytes:
         job_id = None
         try:
@@ -135,10 +182,7 @@ class AudioSpeechService:
             except SpoolDiskLow:
                 raise _error("spool_disk_low", 503) from None
             try:
-                record = await asyncio.to_thread(
-                    self.repository.submit_job, submission,
-                    admission_deadline_at=submission.deadline_at,
-                )
+                record = await self._submit_waiting(submission, abort, stop)
             except (DeadlineExceededError, OverloadedError, NoCompatibleDeployment) as exc:
                 if isinstance(exc, DeadlineExceededError):
                     code, status = "deadline_exceeded", 408
@@ -279,6 +323,7 @@ class AudioSpeechService:
                 self.in_flight -= 1
 
 
+_ADMISSION_RETRY_SECONDS = 0.25
 CREDIT_HEADER = "x-tsumgi-credit"
 _MAX_CREDIT_HEADER_CHARS = 2048
 

@@ -1036,3 +1036,80 @@ async def test_unconfirmed_worker_failure_is_a_502_not_a_504(env):
     await task
     assert_error(response, 502, "backend_failure")
     assert env.repo.list_jobs()[0].status is JobStatus.FAILED
+
+
+def _overload_first(env, monkeypatch, times):
+    original = type(env.repo).submit_job.__get__(env.repo)
+    calls = []
+
+    def submit(*args, **kwargs):
+        calls.append(1)
+        if len(calls) <= times:
+            raise OverloadedError("private-repository-error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.repo, "submit_job", submit)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_admission_wait_retries_an_overloaded_submission_until_it_fits(env, monkeypatch):
+    """#318 G4 option A: wait for a free slot instead of an immediate 429."""
+    calls = _overload_first(env, monkeypatch, 3)
+    env.repo.after_submit = lambda record: publish(env, record)
+    limits = replace(LIMITS, admission_wait_seconds=1.5)
+    response = await post(app(env, limits=limits))
+    assert response.status_code == 200, response.text
+    assert response.content == WAV
+    assert len(calls) == 4
+    assert len({s.idempotency_key for s, _ in env.repo.submissions}) == 1  # same submission, one Job
+
+
+@pytest.mark.asyncio
+async def test_default_keeps_load_shedding_with_one_attempt(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 99)
+    response = await post(app(env))
+    assert_error(response, 429, "overloaded")
+    assert len(calls) == 1 and response.headers["retry-after"] == "2"
+
+
+@pytest.mark.asyncio
+async def test_admission_wait_is_bounded_then_answers_429(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 10**6)
+    limits = replace(LIMITS, admission_wait_seconds=0.4)
+    started = asyncio.get_running_loop().time()
+    response = await post(app(env, limits=limits))
+    elapsed = asyncio.get_running_loop().time() - started
+    assert_error(response, 429, "overloaded")
+    assert response.headers["retry-after"] == "2"
+    assert 0.35 <= elapsed < 1.5 and 2 <= len(calls) <= 8
+
+
+@pytest.mark.asyncio
+async def test_no_waiter_slot_means_immediate_429(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 99)
+    limits = replace(LIMITS, admission_wait_seconds=5, max_admission_waiters=0)
+    response = await post(app(env, limits=limits))
+    assert_error(response, 429, "overloaded")
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_wait_never_outlives_the_request_deadline(env, monkeypatch):
+    _overload_first(env, monkeypatch, 10**6)
+    limits = replace(LIMITS, request_timeout_seconds=0.5, admission_wait_seconds=60)
+    started = asyncio.get_running_loop().time()
+    response = await post(app(env, limits=limits))
+    assert asyncio.get_running_loop().time() - started < 2
+    assert response.status_code in (429, 504)
+
+
+@pytest.mark.parametrize("changes", [
+    {"admission_wait_seconds": -1}, {"admission_wait_seconds": 121},
+    {"admission_wait_seconds": float("nan")}, {"admission_wait_seconds": True},
+    {"admission_wait_seconds": "5"}, {"max_admission_waiters": -1},
+    {"max_admission_waiters": 1025}, {"max_admission_waiters": 1.5},
+])
+def test_admission_wait_limits_are_bounded(changes):
+    with pytest.raises(ValueError):
+        replace(LIMITS, **changes)
