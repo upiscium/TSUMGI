@@ -734,3 +734,43 @@ async def test_cleanup_requested_during_start_preflight_never_restores_admission
             await asyncio.gather(cleanup, return_exceptions=True)
         if not runtime._released:
             await runtime.release()
+
+
+class BindsBetweenProbes(FakeProcess):
+    """#308 E3: the child's first bind lands between inspect() and endpoint_owner()."""
+
+    def __init__(self):
+        super().__init__()
+        self.hidden_inspects = 1
+
+    async def inspect(self):
+        if self.obs is not None and self.hidden_inspects:
+            self.hidden_inspects -= 1
+            return None
+        return self.obs
+
+
+@pytest.mark.asyncio
+async def test_first_bind_between_probes_is_not_a_foreign_endpoint(tmp_path):
+    cfg = make_spec(tmp_path)
+    process = BindsBetweenProbes()
+    runtime = VoicevoxOwnedManagedRuntime(config=cfg, engine=FakeEngine(), process=process)
+    await runtime.start()  # raised voicevox_start_failed before the fix
+    assert (await runtime.health()).ready is True
+    await runtime.release()
+
+
+@pytest.mark.asyncio
+async def test_a_genuinely_foreign_listener_during_start_still_latches_failure(tmp_path):
+    cfg = make_spec(tmp_path)
+    process = FakeProcess()
+    runtime = VoicevoxOwnedManagedRuntime(config=cfg, engine=FakeEngine(), process=process)
+
+    async def launch_nothing(*, config, nonce):
+        process.launch_calls += 1  # our child never appears; someone else listens
+
+    process.launch = launch_nothing
+    process.foreign_pid = 8888
+    with pytest.raises(VoicevoxRuntimeFailure):
+        await runtime.start()
+    assert runtime._state is RuntimeHealthState.FAILED
