@@ -395,3 +395,24 @@ async def test_standard_worker_registration_ack_and_epoch_readback(tmp_path, mon
         assert replies == [201] and not repo.list_jobs()
     finally:
         await _cancel_worker(task)
+
+
+def test_http_request_timeout_follows_the_synthesis_timeout(tmp_path, monkeypatch):
+    """#308 E1: a 10 s HTTP default cut off synthesis the adapter allows 60 s for."""
+    from types import SimpleNamespace
+    from tsumgi.runtime.contracts import RuntimeCompatibility
+
+    cfg = voicevox_manifest.VoicevoxProviderConfig(
+        enabled=True, engine_root=str(tmp_path / "engine"), private_home=str(tmp_path / "private"),
+        port=12345, archive_sha256=ARCHIVE, rights_review_sha256=RIGHTS,
+        validation_evidence_sha256=EVIDENCE,
+    )
+    monkeypatch.setattr(
+        voicevox_manifest.VoicevoxProvider, "compatibility",
+        lambda self, ctx: RuntimeCompatibility(voicevox_manifest.VOICEVOX_PROVIDER_ID, ()),
+    )
+    runtime = voicevox_manifest.VoicevoxProvider(cfg).create_manifest_runtime(
+        SimpleNamespace(worker=SimpleNamespace(worker_id="w")), cfg.serving_declaration(),
+    )
+    http = runtime._engine._config
+    assert http.request_timeout_seconds == http.adapter.synthesis_timeout_seconds == 60.0
