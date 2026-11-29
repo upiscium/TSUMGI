@@ -442,3 +442,19 @@ async def test_http_target_limit_admits_the_largest_declared_text():
     target = "/audio_query?" + urlencode({"text": text, "speaker": 3})
     assert len(text.encode()) <= 8192
     assert len(target) <= voicevox_http._MAX_LINE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, ok", [("a" * 2730, True), ("a" * 2731, False), ("あ" * 2731, False)])
+async def test_engine_character_limit_is_enforced_before_the_engine_call(text, ok):
+    """#308 E2: the pinned engine answers HTTP 500 above 2,730 characters, whatever the bytes."""
+    api, media = FakeVoicevox(), FakeMedia()
+    ex = VoicevoxExecutor(config=config(max_text_bytes=8192, max_query_bytes=1024 * 1024), api=api)
+    if ok:
+        await ex.execute_audio(job(text=text), media)
+        assert api.invocations
+        return
+    with pytest.raises(JobExecutionError) as caught:
+        await ex.execute_audio(job(text=text), media)
+    assert caught.value.code == "text_exceeded" and not caught.value.retryable
+    assert api.invocations == [] and media.calls == []

@@ -344,7 +344,7 @@ class VoicevoxLoopbackHttpApi:
         if (
             type(text) is not str
             or not text.strip()
-            or len(text) > adapter.max_text_bytes
+            or len(text) > min(adapter.max_text_bytes, adapter.max_text_chars)
             or not _speaker(speaker)
         ):
             raise VoicevoxHttpError()

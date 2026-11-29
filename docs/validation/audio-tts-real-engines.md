@@ -326,9 +326,25 @@ controller, real HTTP client). Only sizes and statuses were recorded, no text.
   10.0 s. The serving identity changes (the adapter bundle digest covers
   `voicevox_manifest.py`). The spica test directory and virtualenv were deleted
   afterwards.
-* **E2: the engine itself answers 500 for very long ASCII text.** 2,700 ASCII
-  characters worked, 8,192 returned HTTP 500 within 10 ms (limit not bisected).
-  The adapter reports it as `engine_unavailable`.
-* **E3: one start failed with `voicevox_start_failed` and a retry succeeded**
-  (same command, clean state, no leftover process or run directory). The cause
-  was not found.
+* **E2 (resolved).** The pinned 0.26.2 engine answers HTTP 500 for any text longer
+  than **2,730 characters**, independent of bytes and language: 2,730 characters
+  succeeded and 2,731 failed for both Japanese and ASCII (bisected on spica; the
+  failure comes back in 10 ms). The declared 8,192-byte input limit only coincides
+  with this for Japanese (3 bytes per character); ASCII admitted up to 8,192
+  characters and the engine's 500 surfaced as `engine_unavailable`.
+  `VoicevoxAdapterConfig.max_text_chars` (2,730) now refuses longer text with the
+  fixed `text_exceeded` code before any engine call. **Not fixed: the Gateway.** The
+  serving limits express only `input_bytes`, so the Gateway still admits an
+  8,192-character ASCII request and the client sees a failed Job (502) instead of a
+  400. Expressing a character limit in the serving contract is a contract change
+  and needs a decision. Separately, some inputs fail for their content, not their
+  length (a long unspaced run of letters returned 500 from 1,000 characters on),
+  and are still reported as `engine_unavailable`.
+* **E3 (resolved).** The start failure reproduced in 4 of 30 and 5 of 40 starts on
+  the real engine. The probe returned `voicevox_foreign_endpoint` with no
+  exception: when the child binds its port between `inspect()` (no listener yet)
+  and `endpoint_owner()` (now sees the listener), the owned child was judged a
+  foreign listener and the runtime latched FAILED. `health()` now re-observes
+  once and treats the listener as ours only when the re-observation matches this
+  exact owned process; a different listener still latches FAILED. After the fix
+  0 of 60 starts failed. The Worker log hides the reason (as in G1).

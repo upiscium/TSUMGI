@@ -108,6 +108,10 @@ class VoicevoxAdapterConfig:
     semantic_revision: str
     voices: tuple[VoicevoxVoicePin, ...]
     max_text_bytes: int = 8192
+    # The pinned 0.26.2 engine answers HTTP 500 for any text longer than 2,730
+    # characters (2,730 passed, 2,731 failed, Japanese and ASCII alike; real-engine
+    # run, #308 E2), independent of the byte length. Refuse it before the engine call.
+    max_text_chars: int = 2730
     # Sized for max_text_bytes: a real /audio_query answer is about 20 JSON nodes
     # and 220 bytes per character (docs/validation/audio-tts-real-engines.md D2),
     # so 8,192 bytes of Japanese text (about 2,700 characters) needs about 55k
@@ -134,6 +138,7 @@ class VoicevoxAdapterConfig:
             or len({(x.speaker_uuid, x.style_id) for x in self.voices}) != len(self.voices)
             or any(type(x) is not int or not a <= x <= b for x, a, b in (
                 (self.max_text_bytes, 1, 8192),
+                (self.max_text_chars, 1, 8192),
                 (self.max_query_bytes, 64, 1024 * 1024),
                 (self.max_query_nodes, 16, 262144),
                 (self.max_query_items, 16, 4096),
@@ -346,7 +351,7 @@ class VoicevoxExecutor(AudioJobExecutor):
         text = job.payload["input"]
         if type(text) is not str or not text or not text.strip():
             raise _error("invalid_request")
-        if len(text) > self._config.max_text_bytes:
+        if len(text) > min(self._config.max_text_bytes, self._config.max_text_chars):
             raise _error("text_exceeded")
         try:
             size = len(text.encode("utf-8"))
