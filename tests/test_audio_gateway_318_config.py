@@ -232,3 +232,28 @@ def test_audio_disabled_has_no_text_purge(env, monkeypatch):
                         lambda *a, **k: (seen.update(k), original(*a, **k))[1])
     env.build(None)
     assert seen["audio_text_retention_seconds"] is None
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_speech_admission_wait_defaults_off_and_is_configurable(env, monkeypatch, configured):
+    """G4 option A: opt-in bounded wait for the speech path; off keeps load shedding."""
+    if configured:
+        _set(env, "speech.admission_wait_seconds", 5)
+        _set(env, "speech.max_admission_waiters", 4)
+    seen = _limits(env, monkeypatch)
+    speech = seen["create_audio_speech_router"]
+    assert (speech.admission_wait_seconds, speech.max_admission_waiters) == ((5, 4) if configured else (0, 16))
+
+
+@pytest.mark.parametrize("key, value", [
+    ("admission_wait_seconds", -1), ("admission_wait_seconds", 121), ("admission_wait_seconds", True),
+    ("admission_wait_seconds", "5"), ("max_admission_waiters", -1), ("max_admission_waiters", 1.5),
+])
+def test_speech_admission_wait_is_strict(env, key, value):
+    _set(env, f"speech.{key}", value)
+    _invalid(env)
+
+
+def test_transcriptions_do_not_accept_admission_wait_yet(env):
+    _set(env, "transcriptions.admission_wait_seconds", 5)
+    _invalid(env)

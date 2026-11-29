@@ -84,6 +84,8 @@ unknown keys are still rejected.
 | Key | Default | Meaning |
 |---|---|---|
 | `speech.retry_after_seconds`, `transcriptions.retry_after_seconds` | `2` | Integer seconds (1 to 30) sent as `Retry-After` on every 429 (`overloaded`, `admission_overloaded`). A policy constant, never derived from a Job. |
+| `speech.admission_wait_seconds` | `0` (off) | Opt-in bounded wait (0 to 120 s) for a free slot when admission is overloaded, instead of an immediate 429 (#318 G4, option A). The same submission is retried every 0.25 s; an overloaded submission inserts no Job, so this is safe. The wait never outlives `speech.request_timeout_seconds`, ends if the client disconnects, and is not first-come-first-served. Speech only; not accepted for `transcriptions` (a refused STT admission deletes the staged input, so a retry would restage it; undecided). |
+| `speech.max_admission_waiters` | `16` | At most this many speech requests wait at once (0 to 1024); the rest get 429 with `Retry-After` immediately. |
 | `transcriptions.credit` | unset | Model/licence credit sent as `x-tsumgi-credit` on STT responses (the STT catalog defines none). At most 256 characters, no control characters. |
 | `transcriptions.accepted_sample_rates`, `transcriptions.accepted_channels` | unset (no early check) | What the selected STT Worker takes, for example `[16000]` and `[1]` for faster-whisper. A WAV outside the lists is refused at admission with 415 `unsupported_audio_format`; no spool file and no Job is created. The serving identity is not changed. |
 | `input_spool.min_free_bytes`, `output_spool.min_free_bytes` | `max(1 GiB, 2 x max artifact)` | Free-disk floor of the spool filesystem; `0` disables. Below it, new admission is refused (see below). |
