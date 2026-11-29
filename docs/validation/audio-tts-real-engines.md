@@ -279,3 +279,36 @@ tests). The documentation build was run as described in the repository.
 6. Rights review and Japanese quality listening review by a human; none of
    that was done here.
 7. GPU Style-Bert only if a child GPU path is implemented (S7).
+
+## Resolution of D3, D4 and D5 (#308 follow-up)
+
+Source change in `voicevox_linux_process.py` and `voicevox_manifest.py`. Tested
+with the repository's fake-child tests only; **not repeated with the real 0.26.2
+engine** (the engine archive is not staged where this was written).
+
+* **D3 (resolved).** A launch refused before any subprocess call records its
+  nonce as "refused before spawn". `stop_owned` accepts exactly that nonce once,
+  returns without signalling or inspecting anything, and does not mark the
+  controller aborted, so `start()` failure leaves no cleanup-uncertain state and
+  a later `stop()` / `release()` works. A foreign nonce, a second use, and any
+  failure after a spawn was attempted still fail closed.
+* **D4 (resolved, same pattern as the faster-whisper provider).** `private_home`
+  is now a dedicated **parent** directory (0700, owned by the Worker user).
+  Every start creates a fresh `run-<32 hex>` 0700 directory in it as the child's
+  HOME and holds an exclusive flock on it. The directory is removed after the
+  child is reaped and the port is proven free. `run-*` directories of a dead
+  earlier instance (lock free) are swept at the next start, so a systemd
+  `Restart=` policy on a fixed path works. Any other entry in the parent, a
+  symlink, wrong owner or mode, or four live run directories refuses the start.
+  An existing **empty** `private_home` keeps working unchanged. A directory the
+  operator pre-populated is now refused, as before. Assumes one Worker per
+  `private_home`.
+* **D5 (resolved).** The managed launch argv now ends with
+  `--disable_mutable_api`, so the loopback engine no longer serves the 27
+  mutating operations. **This changes the launch identity.** The flag exists in
+  the engine's `run.py` option set from earlier releases, but was not checked
+  against the pinned 0.26.2 binary here; the real-engine repeat must confirm the
+  engine starts with it and answers 404/405 for `POST /user_dict_word`.
+* **D2 (not changed).** The right caps depend on measured query size for the
+  declared input limit and on the ASCII versus Japanese expansion; no engine was
+  available to measure. See the follow-up report.
