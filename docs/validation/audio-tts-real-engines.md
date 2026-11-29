@@ -309,6 +309,13 @@ engine** (the engine archive is not staged where this was written).
   the engine's `run.py` option set from earlier releases, but was not checked
   against the pinned 0.26.2 binary here; the real-engine repeat must confirm the
   engine starts with it and answers 404/405 for `POST /user_dict_word`.
-* **D2 (not changed).** The right caps depend on measured query size for the
-  declared input limit and on the ASCII versus Japanese expansion; no engine was
-  available to measure. See the follow-up report.
+* **D2 (resolved by raising the caps, estimate not measurement).** The declared
+  input limit (8,192 bytes) is kept. `VoicevoxAdapterConfig` gains
+  `max_query_nodes` (131,072) and `max_query_items` (1,024) and `max_query_bytes`
+  rises to 1 MiB, so a query for about 2,700 Japanese characters (about 55k nodes,
+  600 KB by the reported 20 nodes and 220 bytes per character) fits with roughly
+  2x headroom. The numbers come from the figures in the run above, **not from a
+  new measurement**: the real-engine repeat must send the longest legal input
+  (Japanese and ASCII) and confirm it passes, and that ASCII does not expand
+  beyond the node budget. The preview app keeps its own 16,384-node cap. The
+  adapter configuration changed, which changes the serving identity.
