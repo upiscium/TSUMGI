@@ -431,3 +431,14 @@ def test_query_budget_still_refuses_beyond_the_declared_text_limit():
         _validate_query(_synthetic_query(300), 1024 * 1024, max_nodes=1024, max_items=1024)
     with pytest.raises(Exception):
         _validate_query(_synthetic_query(6 * 40), 1024 * 1024, max_nodes=131072, max_items=16)
+
+
+async def test_http_target_limit_admits_the_largest_declared_text():
+    """#308 D2: 8,192 bytes of Japanese text percent-encode to about 24.6 KB."""
+    from tsumgi.runtime.providers import voicevox_http
+    from urllib.parse import urlencode
+
+    text = "あ" * (8192 // 3)
+    target = "/audio_query?" + urlencode({"text": text, "speaker": 3})
+    assert len(text.encode()) <= 8192
+    assert len(target) <= voicevox_http._MAX_LINE
