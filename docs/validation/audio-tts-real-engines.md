@@ -280,42 +280,48 @@ tests). The documentation build was run as described in the repository.
    that was done here.
 7. GPU Style-Bert only if a child GPU path is implemented (S7).
 
-## Resolution of D3, D4 and D5 (#308 follow-up)
+## Resolution of D2-D5 (#308 follow-up)
 
-Source change in `voicevox_linux_process.py` and `voicevox_manifest.py`. Tested
-with the repository's fake-child tests only; **not repeated with the real 0.26.2
-engine** (the engine archive is not staged where this was written).
+Source change in `voicevox.py`, `voicevox_http.py`, `voicevox_linux_process.py`
+and `voicevox_manifest.py`. Unit tests use fake children; the real engine was
+then run on **spica** (Proxmox LXC, 8 vCPU, CPU only, shared with a production
+Worker, `nice -n 19`, unprivileged `nobody`) with the pinned VOICEVOX 0.26.2
+(archive, `run` and `model/0.vvm` digests matched the pins above), through the
+repository's own `VoicevoxProvider.create_manifest_runtime` (real argv, real
+controller, real HTTP client). Only sizes and statuses were recorded, no text.
 
-* **D3 (resolved).** A launch refused before any subprocess call records its
-  nonce as "refused before spawn". `stop_owned` accepts exactly that nonce once,
-  returns without signalling or inspecting anything, and does not mark the
-  controller aborted, so `start()` failure leaves no cleanup-uncertain state and
-  a later `stop()` / `release()` works. A foreign nonce, a second use, and any
-  failure after a spawn was attempted still fail closed.
-* **D4 (resolved, same pattern as the faster-whisper provider).** `private_home`
-  is now a dedicated **parent** directory (0700, owned by the Worker user).
-  Every start creates a fresh `run-<32 hex>` 0700 directory in it as the child's
-  HOME and holds an exclusive flock on it. The directory is removed after the
-  child is reaped and the port is proven free. `run-*` directories of a dead
-  earlier instance (lock free) are swept at the next start, so a systemd
-  `Restart=` policy on a fixed path works. Any other entry in the parent, a
-  symlink, wrong owner or mode, or four live run directories refuses the start.
-  An existing **empty** `private_home` keeps working unchanged. A directory the
-  operator pre-populated is now refused, as before. Assumes one Worker per
-  `private_home`.
-* **D5 (resolved).** The managed launch argv now ends with
-  `--disable_mutable_api`, so the loopback engine no longer serves the 27
-  mutating operations. **This changes the launch identity.** The flag exists in
-  the engine's `run.py` option set from earlier releases, but was not checked
-  against the pinned 0.26.2 binary here; the real-engine repeat must confirm the
-  engine starts with it and answers 404/405 for `POST /user_dict_word`.
-* **D2 (resolved by raising the caps, estimate not measurement).** The declared
-  input limit (8,192 bytes) is kept. `VoicevoxAdapterConfig` gains
-  `max_query_nodes` (131,072) and `max_query_items` (1,024) and `max_query_bytes`
-  rises to 1 MiB, so a query for about 2,700 Japanese characters (about 55k nodes,
-  600 KB by the reported 20 nodes and 220 bytes per character) fits with roughly
-  2x headroom. The numbers come from the figures in the run above, **not from a
-  new measurement**: the real-engine repeat must send the longest legal input
-  (Japanese and ASCII) and confirm it passes, and that ASCII does not expand
-  beyond the node budget. The preview app keeps its own 16,384-node cap. The
-  adapter configuration changed, which changes the serving identity.
+| Item | Real-engine result |
+| --- | --- |
+| D3 refusal before spawn (foreign file in `private_home`) | start refused; `cleanup_uncertain` false; `stop()` and `release()` returned normally |
+| D4 fresh HOME per start | one `run-*` directory while running (engine wrote its state there), none after `stop()` and after `release()`; a second start on the same path became READY |
+| D5 `--disable_mutable_api` | engine started READY in 1.7 s; `POST /user_dict_word`, `POST /setting`, `POST /import_user_dict` all **403**; `GET /version` and `GET /user_dict` 200. (Not compared with a run without the flag.) |
+| D2 query size, Japanese | about 18 nodes and 207 bytes per character: 1,800 characters = 33k nodes / 373 KB; the declared maximum of 2,730 characters (8,190 bytes) = 50,237 nodes, longest list 827, 565 KB. All pass the new budget (131,072 nodes, 1,024 items, 1 MiB; headroom about 2.6x, 1.2x, 1.9x) and are refused by the old one |
+| D2 query size, ASCII | about 10 nodes and 115 bytes per character; 2,700 characters = 28k nodes / 311 KB, passes |
+
+* **D2 caps (resolved).** `VoicevoxAdapterConfig` gains `max_query_nodes`
+  (131,072) and `max_query_items` (1,024); `max_query_bytes` rises to 1 MiB. The
+  list-size headroom is the thinnest (827 of 1,024 at the maximum Japanese input).
+* **D2 request line (resolved, found by this run).** The HTTP client refused any
+  request target above 16,384 bytes, but Japanese text is percent-encoded to 9
+  bytes per character, so Japanese input above about 1,800 characters failed as
+  `engine_unavailable`. `_MAX_LINE` is now `3 * 8192 + 256`; the 2,730-character
+  query then passed through the adapter's own client.
+* **D5 (resolved)**, **D3 (resolved)**, **D4 (resolved)**: as in the table. The
+  serving identity and the launch identity both change.
+
+### New findings from this run (not fixed; decisions needed)
+
+* **E1: the HTTP request timeout, not the declared limits, bounds the input.**
+  `VoicevoxHttpConfig.request_timeout_seconds` defaults to 10 s and the manifest
+  does not set it, while `synthesis_timeout_seconds` is 60 s. On this CPU a
+  106-character Japanese sentence (21.0 s of audio) took 7.2 s to synthesize
+  (RTF 0.34), so about 150 Japanese characters (about 30 s of audio) is the
+  practical ceiling here; longer input times out as `engine_unavailable`. The
+  duration cap (120 s of audio) would allow roughly 600 characters. In the first
+  run a timed-out synthesis left the engine busy, and the next query also timed out.
+* **E2: the engine itself answers 500 for very long ASCII text.** 2,700 ASCII
+  characters worked, 8,192 returned HTTP 500 within 10 ms (limit not bisected).
+  The adapter reports it as `engine_unavailable`.
+* **E3: one start failed with `voicevox_start_failed` and a retry succeeded**
+  (same command, clean state, no leftover process or run directory). The cause
+  was not found.
