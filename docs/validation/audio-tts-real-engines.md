@@ -319,6 +319,13 @@ controller, real HTTP client). Only sizes and statuses were recorded, no text.
   practical ceiling here; longer input times out as `engine_unavailable`. The
   duration cap (120 s of audio) would allow roughly 600 characters. In the first
   run a timed-out synthesis left the engine busy, and the next query also timed out.
+  **Resolved (#308 follow-up):** the manifest now sets the HTTP request timeout
+  to the adapter's `synthesis_timeout_seconds` (60 s). Repeated on spica with the
+  real engine: a 300-character Japanese input (58.8 s of audio) synthesized in
+  20.8 s through the adapter's own client; with the 10 s default it failed at
+  10.0 s. The serving identity changes (the adapter bundle digest covers
+  `voicevox_manifest.py`). The spica test directory and virtualenv were deleted
+  afterwards.
 * **E2: the engine itself answers 500 for very long ASCII text.** 2,700 ASCII
   characters worked, 8,192 returned HTTP 500 within 10 ms (limit not bisected).
   The adapter reports it as `engine_unavailable`.
