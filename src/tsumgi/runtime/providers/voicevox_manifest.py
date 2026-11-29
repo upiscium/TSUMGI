@@ -159,7 +159,8 @@ class VoicevoxProvider:
             voice_rights_review_sha256=cfg.rights_review_sha256, startup_timeout_seconds=120,
         )
         process = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=VoicevoxLinuxLaunchSpec(
-            spec.executable_path, ("--host", "127.0.0.1", "--port", str(cfg.port)),
+            spec.executable_path,
+            ("--host", "127.0.0.1", "--port", str(cfg.port), "--disable_mutable_api"),
             private_home=cfg.private_home,
         ))
         return VoicevoxOwnedManagedRuntime(config=spec, process=process, engine=VoicevoxLoopbackHttpApi(

@@ -362,7 +362,11 @@ class VoicevoxLoopbackHttpApi:
         if not _speaker(speaker):
             raise VoicevoxHttpError()
         try:
-            _validate_query(query, self._config.adapter.max_query_bytes)
+            _validate_query(
+                query, self._config.adapter.max_query_bytes,
+                max_nodes=self._config.adapter.max_query_nodes,
+                max_items=self._config.adapter.max_query_items,
+            )
             body = json.dumps(
                 query,
                 separators=(",", ":"),
