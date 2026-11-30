@@ -34,9 +34,12 @@ For this bounded lane use only the typed options:
 `settings`, `extraArgs`, `executorSettings`, and `runtime.packages` must be empty.
 Non-audio package selection and existing untyped settings are unchanged.
 
-All three provider configurations name a separately provisioned, empty `0700`
-`private_home` beneath `/var/lib/tsumgi-audio/`. The unit uses that exact
-working directory and writable path, `UMask=0077`, no shared `StateDirectory`,
+All three provider configurations name a separately provisioned `0700`
+`private_home` beneath `/var/lib/tsumgi-audio/`. For the Faster-Whisper and
+VOICEVOX providers it is a dedicated **parent** (one Worker per directory): each
+start creates and afterwards removes a fresh `run-<hex>` HOME inside it, so it may
+hold only such leftovers, and a restart policy needs no re-provisioning. The unit
+uses that exact working directory and writable path, `UMask=0077`, no shared `StateDirectory`,
 no automatic user-home creation, `Restart=no`, and `KillMode=control-group`.
 The module does **not** create, rotate, erase, or repair this private directory
 or existing engine/model/dependency trees. Assets must be reachable through

@@ -724,7 +724,7 @@ in
           && (service.UMask or null) == "0077"
           && (service.ProtectSystem or null) == "strict"
           && (service.ProtectHome or false) == true;
-        message = "Worker audio requires its pre-provisioned private_home beneath /var/lib/tsumgi-audio with matching protected unit paths; no shared StateDirectory or permission repair.";
+        message = "Worker audio requires its pre-provisioned private_home (a dedicated 0700 parent; the Worker creates a fresh run-<hex> HOME in it per start, one Worker per directory) beneath /var/lib/tsumgi-audio with matching protected unit paths; no shared StateDirectory or permission repair.";
       }
       {
         assertion = staticAccountName cfg.user && !(builtins.elem cfg.user [ "root" "tsumgi" ])

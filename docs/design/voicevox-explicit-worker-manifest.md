@@ -45,13 +45,44 @@ independent Worker bearer credential out of both manifests.
    neither host paths nor tokens are part of the public identity. A change
    of adapter bundle requires a new reviewed serving revision. This is not
    the old local trial's identity.
-4. Use an independently provisioned **empty**, private `0700` HOME owned by
-   the engine's service user, separate from the engine tree. The launcher
-   checks the path, does not inherit the operator's HOME/environment, and
-   never creates, empties or chmods this directory. If engine state remains,
-   provision a fresh HOME before the next start rather than reusing it. The
-   entire extracted engine tree, its dependencies and the Worker environment
-   must be trusted and protected against concurrent modification.
+4. `private_home` is an independently provisioned, dedicated, private `0700`
+   **parent** directory owned by the engine's service user, separate from the
+   engine tree (it is not the engine's HOME itself; #308 D4, the same design as
+   the Faster-Whisper provider). The engine writes state (presets, compiled
+   user dictionary) under HOME on every start, so each start creates a fresh
+   `run-<32 hex>` `0700` directory inside it, passes it as the child's `HOME`
+   (nothing is inherited from the operator's HOME/environment) and removes it
+   after the child is reaped and the port is proven free. The launcher still
+   checks the whole path strictly (real directories, no symlinks, owned by root
+   or the service user, not group/world-writable, the parent exactly `0700`
+   and owned by the service user) and never chmods or repairs the parent. It
+   refuses a parent holding anything but its own `run-<hex>` directories. Stale
+   `run-*` directories of a crashed predecessor are removed at the next start
+   unless a live instance holds an exclusive `flock` on them; a leftover that
+   cannot be removed never blocks a start, and only live ones count against a
+   cap of 16. A restart policy on a fixed `private_home` therefore works.
+   **Exactly one Worker per `private_home`**: a second start racing between
+   directory creation and locking is outside that model. The entire extracted
+   engine tree, its dependencies and the Worker environment must be trusted
+   and protected against concurrent modification.
+5. Launch identity and limits (#308 D2, D3, D5). The fixed argv is
+   `--host 127.0.0.1 --port <port> --disable_mutable_api`: the engine refuses
+   its eight state-changing endpoints (`/setting`, user dictionary, presets)
+   with 403, while synthesis, `/version`, `/speakers` and the GET endpoints
+   work. The declared `input_bytes` is **1024** (it was 8192, which the adapter
+   could not honour). It is sized from real-engine measurements: the worst
+   sustained cost per input byte was 30.5 JSON nodes, 316 JSON bytes and 1.81
+   items in the longest list, so the adapter caps are 65,536 nodes, 4,096 items
+   per list and 512 KiB (1 MiB ceiling) for the `/audio_query` answer; the
+   module checks at import that the declared limit times the design cost fits
+   each cap. An answer over a cap fails as `query_exceeded`, malformed ones as
+   `invalid_query`, never as `engine_unavailable`. A launch refused before any
+   process exists (for example an unsafe `private_home`) is recorded as such:
+   the runtime does not become cleanup-uncertain and a later `stop()` succeeds.
+   **These changes alter the adapter source bundle digest and the launch
+   identity. Every existing serving declaration and validation evidence for
+   VOICEVOX must be regenerated, and the new serving revision reviewed, before
+   it is used.**
 
 Only the fixed owned loopback process is used. It verifies the executable
 and VVM before launch; READY requires matching process/listener ownership,

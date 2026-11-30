@@ -50,14 +50,16 @@ the assumption that “PyInstaller needs reexec”.
 
 [`voicevox_manifest.py`](https://github.com/upiscium/TSUMGI/blob/main/src/tsumgi/runtime/providers/voicevox_manifest.py)
 fixes the executable to `<engine_root>/run` and the argv tail to
-`--host 127.0.0.1 --port <port>`. It still rejects activation SetupPlans.
+`--host 127.0.0.1 --port <port> --disable_mutable_api` (the last flag since
+#308 D5). It still rejects activation SetupPlans.
 
 [`voicevox_linux_process.py`](https://github.com/upiscium/TSUMGI/blob/main/src/tsumgi/runtime/providers/voicevox_linux_process.py)
 directly spawns that path, hashes its bytes beforehand, and checks the child's
 executable inode/device/size/mtime, UID, start generation, process group, exact
 argv and owned IPv4 loopback listener. It sets `cwd="/"` and constructs a new
-environment containing only fixed `PATH`, `PYTHONNOUSERSITE` and the validated
-private `HOME`. Service environment variables, including `LD_LIBRARY_PATH`,
+environment containing only fixed `PATH`, `PYTHONNOUSERSITE` and a `HOME` that
+is a fresh per-start `run-<hex>` directory inside the validated `private_home`
+parent (#308 D4). Service environment variables, including `LD_LIBRARY_PATH`,
 `LD_PRELOAD` and `NIX_LD*`, are not copied to that child.
 
 Existing source tests reject another ELF even when PID, generation and the
