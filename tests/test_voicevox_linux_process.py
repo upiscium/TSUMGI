@@ -21,6 +21,7 @@ from astrumweaver.runtime.providers.voicevox_linux_process import (
     VoicevoxLinuxLaunchSpec,
     VoicevoxOwnedProcessError,
 )
+from astrumweaver.runtime.providers.voicevox_linux_process import _verified_private_home
 from astrumweaver.runtime.providers.voicevox_managed import (
     VoicevoxOwnedManagedRuntime,
     VoicevoxRuntimeFailure,
@@ -28,6 +29,21 @@ from astrumweaver.runtime.providers.voicevox_managed import (
 from astrumweaver.serving import ServingDeploymentDeclaration
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux procfs only")
+
+
+def test_private_home_must_be_operator_owned_exact_0700(tmp_path):
+    home = tmp_path / "private-home"
+    home.mkdir(mode=0o700)
+    os.chmod(home, 0o700)
+    _verified_private_home(str(home))
+    os.chmod(home, 0o750)
+    with pytest.raises(VoicevoxOwnedProcessError):
+        _verified_private_home(str(home))
+    os.chmod(home, 0o700)
+    with pytest.raises(VoicevoxOwnedProcessError):
+        _verified_private_home(str(tmp_path / "missing"))
+    with pytest.raises(VoicevoxOwnedProcessError):
+        _verified_private_home(str(home / ".." / "private-home"))
 
 RUNNER = r"""
 import socket

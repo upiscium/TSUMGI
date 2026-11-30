@@ -27,6 +27,34 @@ from astrumweaver.runtime.providers.voicevox_http import (
 )
 
 
+@pytest.mark.parametrize("case", ["match", "bad_uuid", "bad_name", "bad_type", "duplicate"])
+async def test_strict_style_identity_is_checked_on_speakers_request(monkeypatch, case):
+    api = VoicevoxLoopbackHttpApi(VoicevoxHttpConfig(
+        endpoint="http://127.0.0.1:54999", adapter=pinned_adapter(),
+        strict_style_identity=("ずんだもん", "ノーマル", "streaming_talk"),
+    ))
+    style = {"id": 3, "name": "ノーマル", "type": "streaming_talk"}
+    speaker = {"name": "ずんだもん", "speaker_uuid": UUID, "styles": [style]}
+    if case == "bad_uuid":
+        speaker["speaker_uuid"] = "other"
+    elif case == "bad_name":
+        speaker["name"] = "other"
+    elif case == "bad_type":
+        style["type"] = "talk"
+    rows = [speaker] * (2 if case == "duplicate" else 1)
+
+    async def get(method, path, **_):
+        assert (method, path) == ("GET", "/speakers")
+        return json.dumps(rows).encode()
+
+    monkeypatch.setattr(api, "_request", get)
+    if case == "match":
+        assert await api.speakers() == rows
+    else:
+        with pytest.raises(VoicevoxHttpError):
+            await api.speakers()
+
+
 class SyntheticEngine:
     def __init__(self, *, mode: str = "ok") -> None:
         self.mode = mode

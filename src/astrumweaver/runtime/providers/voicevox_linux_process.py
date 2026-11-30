@@ -79,6 +79,7 @@ class VoicevoxLinuxLaunchSpec:
     auxiliary_path: str | None = None
     auxiliary_sha256: str | None = None
     stop_timeout_seconds: float = 2.0
+    private_home: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -107,6 +108,8 @@ class VoicevoxLinuxLaunchSpec:
             or not math.isfinite(self.stop_timeout_seconds)
             or not 0 < self.stop_timeout_seconds <= 60
         ):
+            raise ValueError("VOICEVOX owned process launch configuration is invalid")
+        if self.private_home is not None and not _strict_path(self.private_home):
             raise ValueError("VOICEVOX owned process launch configuration is invalid")
 
 
@@ -154,6 +157,34 @@ def _verified_file(path: str, expected: str) -> tuple[int, int, int, int]:
         finally:
             os.close(fd)
     except (OSError, UnicodeError, ValueError, TypeError):
+        _fail()
+
+
+def _verified_private_home(path: str) -> None:
+    """Verify an operator-provisioned HOME without changing its filesystem."""
+    if not _strict_path(path):
+        _fail()
+    current = "/"
+    try:
+        for part in Path(path).parts[1:]:
+            current = os.path.join(current, part)
+            info = os.lstat(current)
+            if stat.S_ISLNK(info.st_mode):
+                _fail()
+            if current == path:
+                if (
+                    not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o700
+                ):
+                    _fail()
+            elif info.st_mode & 0o022 and not (
+                info.st_uid == 0
+                and stat.S_ISDIR(info.st_mode)
+                and info.st_mode & stat.S_ISVTX
+            ):
+                _fail()
+    except OSError:
         _fail()
 
 
@@ -457,6 +488,17 @@ class LinuxVoicevoxOwnedProcessControl:
                     self._check_before_launch, config, port
                 )
                 exe_identity, model_identity, aux_identity = artifacts
+                if self._launch_spec.private_home is not None:
+                    await asyncio.to_thread(
+                        _verified_private_home, self._launch_spec.private_home
+                    )
+                    child_env = {
+                        "PATH": "/usr/bin:/bin",
+                        "PYTHONNOUSERSITE": "1",
+                        "HOME": self._launch_spec.private_home,
+                    }
+                else:
+                    child_env = {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
                 spawn = asyncio.create_task(
                     asyncio.create_subprocess_exec(
                         config.executable_path,
@@ -464,7 +506,7 @@ class LinuxVoicevoxOwnedProcessControl:
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL,
-                        env={"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"},
+                        env=child_env,
                         cwd="/",
                         close_fds=True,
                         start_new_session=True,

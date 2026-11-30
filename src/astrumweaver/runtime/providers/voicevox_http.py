@@ -45,6 +45,7 @@ class VoicevoxHttpConfig:
     endpoint: str
     adapter: VoicevoxAdapterConfig
     request_timeout_seconds: float = 10.0
+    strict_style_identity: tuple[str, str, str] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -74,6 +75,12 @@ class VoicevoxHttpConfig:
             type(self.request_timeout_seconds) not in (float, int)
             or not math.isfinite(self.request_timeout_seconds)
             or not 0 < self.request_timeout_seconds <= 300
+        ):
+            raise _invalid()
+        if self.strict_style_identity is not None and (
+            type(self.strict_style_identity) is not tuple
+            or len(self.strict_style_identity) != 3
+            or any(type(item) is not str or not item for item in self.strict_style_identity)
         ):
             raise _invalid()
 
@@ -275,12 +282,15 @@ class VoicevoxLoopbackHttpApi:
             and type(max_bytes) is int
             and 0 < max_bytes <= _MAX_SPEAKERS
         ):
-            return await self._request(
+            raw = await self._request(
                 "GET",
                 path,
                 max_bytes=max_bytes,
                 media_type=_JSON_TYPE,
             )
+            if path == "/speakers" and self._config.strict_style_identity is not None:
+                self._check_style_identity(_decoded_json(raw))
+            return raw
         raise VoicevoxHttpError()
 
     async def version(self) -> str:
@@ -296,6 +306,26 @@ class VoicevoxLoopbackHttpApi:
         if type(value) is not list:
             raise VoicevoxHttpError()
         return value
+
+    def _check_style_identity(self, raw: object) -> None:
+        pin, = self._config.adapter.voices
+        if type(raw) is not list or not 1 <= len(raw) <= 1024:
+            raise VoicevoxHttpError()
+        matches = []
+        for speaker in raw:
+            if type(speaker) is not dict or type(speaker.get("speaker_uuid")) is not str:
+                raise VoicevoxHttpError()
+            styles = speaker.get("styles")
+            if type(styles) is not list or not styles:
+                raise VoicevoxHttpError()
+            for style in styles:
+                if type(style) is not dict or type(style.get("id")) is not int:
+                    raise VoicevoxHttpError()
+                if style["id"] == pin.style_id:
+                    matches.append((speaker["speaker_uuid"], speaker.get("name"),
+                                    style.get("name"), style.get("type")))
+        if matches != [(pin.speaker_uuid, *self._config.strict_style_identity)]:
+            raise VoicevoxHttpError()
 
     async def audio_query(self, *, text: str, speaker: int) -> object:
         adapter = self._config.adapter
