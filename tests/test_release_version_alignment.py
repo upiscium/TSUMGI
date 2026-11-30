@@ -9,7 +9,7 @@ PROJECT_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"
 # Only the v0.4.0 RC is accepted for the current source.
 # A GA promotion must be reviewed separately before adding stable metadata.
 EXPECTED_NIX_VERSION_BY_PYTHON = {
-    "0.4.0rc1": "0.4.0pre1",
+    "0.4.0rc2": "0.4.0pre2",
 }
 assert PROJECT_VERSION in EXPECTED_NIX_VERSION_BY_PYTHON, PROJECT_VERSION
 CURRENT_NIX_VERSION = EXPECTED_NIX_VERSION_BY_PYTHON[PROJECT_VERSION]
@@ -109,9 +109,9 @@ def _assert_current_nix_product_attributes(path: str, data: str) -> None:
 def test_rc_candidate_product_versions_align_across_python_and_nix() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["name"] == "tsumgi"
-    assert project["version"] == "0.4.0rc1"
+    assert project["version"] == "0.4.0rc2"
     assert project["version"] == PROJECT_VERSION
-    assert re.fullmatch(r"0\.4\.0rc1", project["version"])
+    assert re.fullmatch(r"0\.4\.0rc2", project["version"])
     for path in EXPECTED_NIX_PRODUCT_ATTRIBUTES:
         _assert_current_nix_product_attributes(path, (ROOT / path).read_text())
     assert (ROOT / "src/tsumgi").is_dir()
@@ -318,6 +318,7 @@ def test_v013_ga_notes_and_rc_history_remain_historical_releases() -> None:
         "docs/releases/v0.3.0-rc.3.md": "0e39061890f381c269011242bc7c7c28a9410ddd825f66cbaa4a0a0e46502765",
         "docs/releases/v0.2.0.md": "91a34b6e28686b4f0d98f57483a95849640a85d070c7c173fe4b307e96578fe5",
         "docs/releases/v0.3.0.md": "1bf4292e9b34a3056551ac64ed4c89eed7a4b7e1a7c844477d907d75f96fd63b",
+        "docs/releases/v0.4.0-rc.1.md": "83ae50beec0522b99c3a6a37c37597a0dfcd379ba6f3f2729d3959fdb578f2d7",
     }
     for path, digest in frozen_docs.items():
         assert hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest, path
@@ -469,11 +470,11 @@ def test_v030_ga_notes_remain_a_historical_release() -> None:
 
 
 def test_v040_rc_notes_match_metadata_and_state_the_schema_step() -> None:
-    rc = (ROOT / "docs/releases/v0.4.0-rc.1.md").read_text()
+    rc = (ROOT / "docs/releases/v0.4.0-rc.2.md").read_text()
     readme = (ROOT / "README.md").read_text()
     flat = " ".join(rc.split())
-    assert PROJECT_VERSION == "0.4.0rc1" and CURRENT_NIX_VERSION == "0.4.0pre1"
-    assert "| Git tag | `v0.4.0-rc.1`" in rc
+    assert PROJECT_VERSION == "0.4.0rc2" and CURRENT_NIX_VERSION == "0.4.0pre2"
+    assert "| Git tag | `v0.4.0-rc.2`" in rc
     assert f"`tsumgi=={PROJECT_VERSION}`" in rc
     assert f"`{CURRENT_NIX_VERSION}`" in rc
     assert "Published `v0.3.0`" in rc
@@ -483,6 +484,6 @@ def test_v040_rc_notes_match_metadata_and_state_the_schema_step() -> None:
     assert "still has no authentication" in flat
     assert "does not update any running service" in flat
     assert "SHA256SUMS" in rc
-    assert "docs/releases/v0.4.0-rc.1.md" in readme
+    assert "docs/releases/v0.4.0-rc.2.md" in readme
     # The published stable line stays v0.3.0 until GA is promoted.
     assert "> **Published stable release:** [v0.3.0]" in readme
