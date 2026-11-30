@@ -388,3 +388,73 @@ def test_unqualified_source_executor_cannot_advertise_ja_wav():
         require_executor_serving_features(
             executor, declaration({"ja", "wav", "unverified-native-feature"})
         )
+
+
+def _synthetic_query(chars: int) -> dict:
+    """Shaped like a real /audio_query answer: one mora per character, about 20
+    JSON nodes and 220 bytes per character (figures reported by the real-engine run, #308 D2; not re-measured)."""
+    mora = {"text": "ア", "consonant": None, "consonant_length": None,
+            "vowel": "a", "vowel_length": 0.1, "pitch": 5.0}
+    phrases, left = [], chars
+    while left > 0:
+        n = min(6, left)  # about one accent phrase per 6 characters
+        phrases.append({"moras": [dict(mora) for _ in range(n)], "accent": 1,
+                        "pause_mora": None, "is_interrogative": False})
+        left -= n
+    return {"accent_phrases": phrases, "speedScale": 1.0, "pitchScale": 0.0,
+            "intonationScale": 1.0, "volumeScale": 1.0, "prePhonemeLength": 0.1,
+            "postPhonemeLength": 0.1, "outputSamplingRate": 24000,
+            "outputStereo": False, "kana": "ア" * chars}
+
+
+def test_default_query_budget_covers_the_declared_text_limit():
+    from tsumgi.runtime.providers.voicevox import VoicevoxAdapterConfig, _validate_query
+    import dataclasses
+    import json
+
+    fields = {f.name: f for f in dataclasses.fields(VoicevoxAdapterConfig)}
+    cap_text = fields["max_text_bytes"].default
+    chars = cap_text // 3  # Japanese text, 3 UTF-8 bytes per character
+    query = _synthetic_query(chars)
+    assert len(json.dumps(query, ensure_ascii=False).encode()) < fields["max_query_bytes"].default
+    assert _validate_query(
+        query, fields["max_query_bytes"].default,
+        max_nodes=fields["max_query_nodes"].default,
+        max_items=fields["max_query_items"].default,
+    ) is query
+
+
+def test_query_budget_still_refuses_beyond_the_declared_text_limit():
+    from tsumgi.runtime.providers.voicevox import _validate_query
+
+    with pytest.raises(Exception):
+        _validate_query(_synthetic_query(300), 1024 * 1024, max_nodes=1024, max_items=1024)
+    with pytest.raises(Exception):
+        _validate_query(_synthetic_query(6 * 40), 1024 * 1024, max_nodes=131072, max_items=16)
+
+
+async def test_http_target_limit_admits_the_largest_declared_text():
+    """#308 D2: 8,192 bytes of Japanese text percent-encode to about 24.6 KB."""
+    from tsumgi.runtime.providers import voicevox_http
+    from urllib.parse import urlencode
+
+    text = "あ" * (8192 // 3)
+    target = "/audio_query?" + urlencode({"text": text, "speaker": 3})
+    assert len(text.encode()) <= 8192
+    assert len(target) <= voicevox_http._MAX_LINE
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text, ok", [("a" * 2730, True), ("a" * 2731, False), ("あ" * 2731, False)])
+async def test_engine_character_limit_is_enforced_before_the_engine_call(text, ok):
+    """#308 E2: the pinned engine answers HTTP 500 above 2,730 characters, whatever the bytes."""
+    api, media = FakeVoicevox(), FakeMedia()
+    ex = VoicevoxExecutor(config=config(max_text_bytes=8192, max_query_bytes=1024 * 1024), api=api)
+    if ok:
+        await ex.execute_audio(job(text=text), media)
+        assert api.invocations
+        return
+    with pytest.raises(JobExecutionError) as caught:
+        await ex.execute_audio(job(text=text), media)
+    assert caught.value.code == "text_exceeded" and not caught.value.retryable
+    assert api.invocations == [] and media.calls == []

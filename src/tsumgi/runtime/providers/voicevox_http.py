@@ -22,7 +22,11 @@ _WAV_TYPE = "audio/wav"
 _MAX_VERSION = 256
 _MAX_SPEAKERS = 256 * 1024
 _MAX_HEADER = 8192
-_MAX_LINE = 16384
+# Worst-case request target for the largest declared text (VoicevoxAdapterConfig
+# max_text_bytes = 8192): every UTF-8 byte is percent-encoded to 3 bytes, plus the
+# path and the speaker parameter. A smaller cap refused Japanese input above
+# about 1,800 characters although the declared limit allows 2,700 (#308 D2).
+_MAX_LINE = 3 * 8192 + 256
 _CHUNK_LINE = re.compile(rb"[0-9a-fA-F]{1,8}\r\n\Z")
 _CONTENT_LENGTH = re.compile(r"(?:0|[1-9][0-9]{0,9})\Z")
 
@@ -340,7 +344,7 @@ class VoicevoxLoopbackHttpApi:
         if (
             type(text) is not str
             or not text.strip()
-            or len(text) > adapter.max_text_bytes
+            or len(text) > min(adapter.max_text_bytes, adapter.max_text_chars)
             or not _speaker(speaker)
         ):
             raise VoicevoxHttpError()
@@ -362,7 +366,11 @@ class VoicevoxLoopbackHttpApi:
         if not _speaker(speaker):
             raise VoicevoxHttpError()
         try:
-            _validate_query(query, self._config.adapter.max_query_bytes)
+            _validate_query(
+                query, self._config.adapter.max_query_bytes,
+                max_nodes=self._config.adapter.max_query_nodes,
+                max_items=self._config.adapter.max_query_items,
+            )
             body = json.dumps(
                 query,
                 separators=(",", ":"),

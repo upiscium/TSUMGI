@@ -503,6 +503,19 @@ class VoicevoxOwnedManagedRuntime(ManagedRuntime):
                         return self._fail("voicevox_owned_process_lost")
                     owner = await self._process.endpoint_owner()
                     if owner is not None:
+                        # The child's first bind can land between inspect() and
+                        # endpoint_owner(): the listener is then ours but was not
+                        # observable a moment ago (#308 E3, about 1 start in 8 on
+                        # a real engine). Only a re-observation that matches this
+                        # exact owned process may keep the start going; anything
+                        # else is a foreign listener and still latches FAILED.
+                        again = await self._process.inspect()
+                        if (
+                            again is not None
+                            and self._matches(again)
+                            and again.pid == owner
+                        ):
+                            return self._health(RuntimeHealthState.STARTING)
                         return self._fail("voicevox_foreign_endpoint")
                     return self._health(RuntimeHealthState.STARTING)
                 if not self._matches(obs):

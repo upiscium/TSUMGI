@@ -279,3 +279,72 @@ tests). The documentation build was run as described in the repository.
 6. Rights review and Japanese quality listening review by a human; none of
    that was done here.
 7. GPU Style-Bert only if a child GPU path is implemented (S7).
+
+## Resolution of D2-D5 (#308 follow-up)
+
+Source change in `voicevox.py`, `voicevox_http.py`, `voicevox_linux_process.py`
+and `voicevox_manifest.py`. Unit tests use fake children; the real engine was
+then run on **spica** (Proxmox LXC, 8 vCPU, CPU only, shared with a production
+Worker, `nice -n 19`, unprivileged `nobody`) with the pinned VOICEVOX 0.26.2
+(archive, `run` and `model/0.vvm` digests matched the pins above), through the
+repository's own `VoicevoxProvider.create_manifest_runtime` (real argv, real
+controller, real HTTP client). Only sizes and statuses were recorded, no text.
+
+| Item | Real-engine result |
+| --- | --- |
+| D3 refusal before spawn (foreign file in `private_home`) | start refused; `cleanup_uncertain` false; `stop()` and `release()` returned normally |
+| D4 fresh HOME per start | one `run-*` directory while running (engine wrote its state there), none after `stop()` and after `release()`; a second start on the same path became READY |
+| D5 `--disable_mutable_api` | engine started READY in 1.7 s; `POST /user_dict_word`, `POST /setting`, `POST /import_user_dict` all **403**; `GET /version` and `GET /user_dict` 200. (Not compared with a run without the flag.) |
+| D2 query size, Japanese | about 18 nodes and 207 bytes per character: 1,800 characters = 33k nodes / 373 KB; the declared maximum of 2,730 characters (8,190 bytes) = 50,237 nodes, longest list 827, 565 KB. All pass the new budget (131,072 nodes, 1,024 items, 1 MiB; headroom about 2.6x, 1.2x, 1.9x) and are refused by the old one |
+| D2 query size, ASCII | about 10 nodes and 115 bytes per character; 2,700 characters = 28k nodes / 311 KB, passes |
+
+* **D2 caps (resolved).** `VoicevoxAdapterConfig` gains `max_query_nodes`
+  (131,072) and `max_query_items` (1,024); `max_query_bytes` rises to 1 MiB. The
+  list-size headroom is the thinnest (827 of 1,024 at the maximum Japanese input).
+* **D2 request line (resolved, found by this run).** The HTTP client refused any
+  request target above 16,384 bytes, but Japanese text is percent-encoded to 9
+  bytes per character, so Japanese input above about 1,800 characters failed as
+  `engine_unavailable`. `_MAX_LINE` is now `3 * 8192 + 256`; the 2,730-character
+  query then passed through the adapter's own client.
+* **D5 (resolved)**, **D3 (resolved)**, **D4 (resolved)**: as in the table. The
+  serving identity and the launch identity both change.
+
+### New findings from this run (not fixed; decisions needed)
+
+* **E1: the HTTP request timeout, not the declared limits, bounds the input.**
+  `VoicevoxHttpConfig.request_timeout_seconds` defaults to 10 s and the manifest
+  does not set it, while `synthesis_timeout_seconds` is 60 s. On this CPU a
+  106-character Japanese sentence (21.0 s of audio) took 7.2 s to synthesize
+  (RTF 0.34), so about 150 Japanese characters (about 30 s of audio) is the
+  practical ceiling here; longer input times out as `engine_unavailable`. The
+  duration cap (120 s of audio) would allow roughly 600 characters. In the first
+  run a timed-out synthesis left the engine busy, and the next query also timed out.
+  **Resolved (#308 follow-up):** the manifest now sets the HTTP request timeout
+  to the adapter's `synthesis_timeout_seconds` (60 s). Repeated on spica with the
+  real engine: a 300-character Japanese input (58.8 s of audio) synthesized in
+  20.8 s through the adapter's own client; with the 10 s default it failed at
+  10.0 s. The serving identity changes (the adapter bundle digest covers
+  `voicevox_manifest.py`). The spica test directory and virtualenv were deleted
+  afterwards.
+* **E2 (resolved).** The pinned 0.26.2 engine answers HTTP 500 for any text longer
+  than **2,730 characters**, independent of bytes and language: 2,730 characters
+  succeeded and 2,731 failed for both Japanese and ASCII (bisected on spica; the
+  failure comes back in 10 ms). The declared 8,192-byte input limit only coincides
+  with this for Japanese (3 bytes per character); ASCII admitted up to 8,192
+  characters and the engine's 500 surfaced as `engine_unavailable`.
+  `VoicevoxAdapterConfig.max_text_chars` (2,730) now refuses longer text with the
+  fixed `text_exceeded` code before any engine call. **Not fixed: the Gateway.** The
+  serving limits express only `input_bytes`, so the Gateway still admits an
+  8,192-character ASCII request and the client sees a failed Job (502) instead of a
+  400. Expressing a character limit in the serving contract is a contract change
+  and needs a decision. Separately, some inputs fail for their content, not their
+  length (a long unspaced run of letters returned 500 from 1,000 characters on),
+  and are still reported as `engine_unavailable`.
+* **E3 (resolved).** The start failure reproduced in 4 of 30 and 5 of 40 starts on
+  the real engine. The probe returned `voicevox_foreign_endpoint` with no
+  exception: when the child binds its port between `inspect()` (no listener yet)
+  and `endpoint_owner()` (now sees the listener), the owned child was judged a
+  foreign listener and the runtime latched FAILED. `health()` now re-observes
+  once and treats the listener as ours only when the re-observation matches this
+  exact owned process; a different listener still latches FAILED. After the fix
+  0 of 60 starts failed. The Worker log hides the reason (as in G1).

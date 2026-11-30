@@ -8,14 +8,17 @@ certificate, external process kill, RuntimeProvider registration or deployment.
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +26,8 @@ from .voicevox_managed import VoicevoxOwnedRuntimeSpec, VoicevoxProcessObservati
 
 _PIN = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _MAX_FILE = 16 * 1024 * 1024 * 1024
+_RUN_DIR = re.compile(r"run-[0-9a-f]{32}\Z")
+_MAX_LIVE_RUN_DIRS = 4
 
 
 class VoicevoxOwnedProcessError(RuntimeError):
@@ -115,11 +120,52 @@ class VoicevoxLinuxLaunchSpec:
             raise ValueError("VOICEVOX owned process launch configuration is invalid")
 
 
-def _launch_environment(spec: VoicevoxLinuxLaunchSpec) -> dict[str, str]:
+def _force_rmtree(path: str) -> None:
+    def fix(func, target, _exc):
+        try:
+            # Never chmod through a symlink planted by a dead child.
+            parent = os.path.dirname(target)
+            if not os.path.islink(parent):
+                os.chmod(parent, 0o700)
+            if not os.path.islink(target):
+                os.chmod(target, 0o700)
+            func(target)
+        except OSError:
+            pass
+
+    shutil.rmtree(path, onerror=fix)
+
+
+def _release_run_home(run: str | None, lock: int | None) -> None:
+    """Best effort: a leftover is swept by the next start and never blocks it."""
+    if run is not None:
+        _force_rmtree(run)
+    if lock is not None:
+        try:
+            os.close(lock)
+        except OSError:
+            pass
+
+
+def _prepare_launch(
+    spec: VoicevoxLinuxLaunchSpec,
+) -> tuple[dict[str, str], str | None, int | None]:
+    """Child environment plus this start's fresh HOME.
+
+    ``private_home`` is a dedicated PARENT directory, not the child's HOME (the
+    engine writes ``.local/share/voicevox-engine`` on every start, so a fixed
+    HOME would refuse every restart). Each start creates a fresh ``run-<32 hex>``
+    0700 directory inside it as the child's HOME and holds an exclusive flock on
+    it. Run directories of a dead earlier instance (lock free) are removed;
+    nothing is reused between runs and nothing outside ``run-*`` is ever touched.
+    Assumes one Worker per ``private_home``.
+    """
     env = {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
     if spec.private_home is None:
-        return env
+        return env, None, None
     home = Path(spec.private_home)
+    run: str | None = None
+    lock: int | None = None
     try:
         for path in (*reversed(home.parents), home):
             info = path.lstat()
@@ -131,15 +177,43 @@ def _launch_environment(spec: VoicevoxLinuxLaunchSpec) -> dict[str, str]:
                 _fail()
             if path == home and (info.st_uid != os.geteuid() or mode != 0o700):
                 _fail()
-        # Do not load old engine settings, third-party voice libraries or a
-        # service account's regular HOME. Rotation is explicit; never erase it.
+        # Only this module's own run directories may exist in the parent: do
+        # not load old engine settings, third-party voice libraries or a
+        # service account's regular HOME.
+        stale = []
         with os.scandir(home) as entries:
-            if next(entries, None) is not None:
-                _fail()
-    except OSError:
+            for entry in entries:
+                info = entry.stat(follow_symlinks=False)
+                if (not _RUN_DIR.fullmatch(entry.name) or not stat.S_ISDIR(info.st_mode)
+                        or info.st_uid != os.geteuid()):
+                    _fail()
+                stale.append(entry.path)
+        live = 0
+        for path in stale:
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            except OSError:
+                continue
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                live += 1  # live owner
+                continue
+            else:
+                _force_rmtree(path)
+            finally:
+                os.close(fd)
+        if live >= _MAX_LIVE_RUN_DIRS:
+            _fail()
+        run = str(home / ("run-" + uuid.uuid4().hex))
+        os.mkdir(run, 0o700)
+        lock = os.open(run, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except Exception:
+        _release_run_home(run, lock)
         raise VoicevoxOwnedProcessError() from None
-    env["HOME"] = str(home)
-    return env
+    env["HOME"] = run
+    return env, run, lock
 
 
 def _verified_file(path: str, expected: str) -> tuple[int, int, int, int]:
@@ -278,7 +352,16 @@ def _process_socket_inodes(pid: int) -> frozenset[int]:
     inodes = set()
     try:
         for entry in Path(f"/proc/{pid}/fd").iterdir():
-            link = os.readlink(entry)
+            try:
+                link = os.readlink(entry)
+            except FileNotFoundError:
+                # The listing is a snapshot of a live process. A descriptor
+                # (typically one HTTP connection of the engine) closed between
+                # the listing and this read no longer exists, so it cannot
+                # be the listener. Skipping it keeps the strict test: the
+                # listener inode must still be in the set. A vanished fd
+                # directory itself (dead process) still fails above.
+                continue
             if link.startswith("socket:[") and link.endswith("]"):
                 inodes.add(int(link[8:-1]))
     except (OSError, ValueError):
@@ -356,6 +439,10 @@ class LinuxVoicevoxOwnedProcessControl:
         self._pending_verification: asyncio.Task | None = None
         self._pending_reap: asyncio.Task[int] | None = None
         self._verified_nonce: str | None = None
+        # A launch refused before any process existed: nothing to stop.
+        self._refused_nonce: str | None = None
+        self._run_home: str | None = None
+        self._run_lock: int | None = None
         # Every admitted stop request fences new owner observations until
         # its own completion. Do not let a cancelled lock waiter clear a
         # concurrent stop's fence; the epoch also invalidates in-flight
@@ -491,6 +578,7 @@ class LinuxVoicevoxOwnedProcessControl:
             if self._aborted or self._proc is not None or self._nonce is not None:
                 _fail()
             self._verified_nonce = None
+            self._refused_nonce = None
             if (
                 config != self._config
                 or config.executable_path != self._launch_spec.executable_path
@@ -499,12 +587,16 @@ class LinuxVoicevoxOwnedProcessControl:
             ):
                 _fail()
             port = self._port(config)
+            spawn_started = False
             try:
                 artifacts = await asyncio.to_thread(
                     self._check_before_launch, config, port
                 )
                 exe_identity, model_identity, aux_identity = artifacts
-                child_env = await asyncio.to_thread(_launch_environment, self._launch_spec)
+                child_env, self._run_home, self._run_lock = await asyncio.to_thread(
+                    _prepare_launch, self._launch_spec
+                )
+                spawn_started = True
                 spawn = asyncio.create_task(
                     asyncio.create_subprocess_exec(
                         config.executable_path,
@@ -550,9 +642,21 @@ class LinuxVoicevoxOwnedProcessControl:
             except BaseException as error:
                 if self._proc is not None:
                     await self._reap_newborn()
+                elif not spawn_started:
+                    # Refused before any subprocess call: no process, no
+                    # nonce authority to clean up. Record that so the owning
+                    # runtime's stop_owned can confirm "nothing to stop"
+                    # instead of staying cleanup-uncertain forever.
+                    self._refused_nonce = nonce
+                    self._release_run_home()
                 if not isinstance(error, Exception):
                     raise
                 raise VoicevoxOwnedProcessError() from None
+
+    def _release_run_home(self) -> None:
+        run, self._run_home = self._run_home, None
+        lock, self._run_lock = self._run_lock, None
+        _release_run_home(run, lock)
 
     async def _reap_delayed_spawn(
         self,
@@ -631,6 +735,8 @@ class LinuxVoicevoxOwnedProcessControl:
         self._aux_identity = None
         self._start_ticks = None
         self._pending_reap = None
+        # The child is reaped and the port proven free: its HOME is dead state.
+        self._release_run_home()
 
     async def _finish_verification(self) -> None:
         pending = self._pending_verification
@@ -675,6 +781,15 @@ class LinuxVoicevoxOwnedProcessControl:
             or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", nonce)
         ):
             _fail()
+        if (
+            nonce == self._refused_nonce
+            and self._proc is None
+            and self._nonce is None
+            and self._pending_spawn_cleanup is None
+            and not self._aborted
+        ):
+            self._refused_nonce = None
+            return  # Launch was refused before spawning: nothing ever ran.
         if nonce not in (self._nonce, self._verified_nonce, self._aborted_nonce):
             _fail()  # A foreign request has no authority over this instance.
         deadline = (

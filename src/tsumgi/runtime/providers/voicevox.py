@@ -108,7 +108,17 @@ class VoicevoxAdapterConfig:
     semantic_revision: str
     voices: tuple[VoicevoxVoicePin, ...]
     max_text_bytes: int = 8192
-    max_query_bytes: int = 256 * 1024
+    # The pinned 0.26.2 engine answers HTTP 500 for any text longer than 2,730
+    # characters (2,730 passed, 2,731 failed, Japanese and ASCII alike; real-engine
+    # run, #308 E2), independent of the byte length. Refuse it before the engine call.
+    max_text_chars: int = 2730
+    # Sized for max_text_bytes: a real /audio_query answer is about 20 JSON nodes
+    # and 220 bytes per character (docs/validation/audio-tts-real-engines.md D2),
+    # so 8,192 bytes of Japanese text (about 2,700 characters) needs about 55k
+    # nodes and 600 KB. These defaults leave roughly 2x headroom.
+    max_query_bytes: int = 1024 * 1024
+    max_query_nodes: int = 131072
+    max_query_items: int = 1024
     max_output_bytes: int = _MAX_WAV
     max_duration_seconds: float = 120.0
     synthesis_timeout_seconds: float = 60.0
@@ -128,7 +138,10 @@ class VoicevoxAdapterConfig:
             or len({(x.speaker_uuid, x.style_id) for x in self.voices}) != len(self.voices)
             or any(type(x) is not int or not a <= x <= b for x, a, b in (
                 (self.max_text_bytes, 1, 8192),
-                (self.max_query_bytes, 64, 256 * 1024),
+                (self.max_text_chars, 1, 8192),
+                (self.max_query_bytes, 64, 1024 * 1024),
+                (self.max_query_nodes, 16, 262144),
+                (self.max_query_items, 16, 4096),
                 (self.max_output_bytes, 46, _MAX_WAV),
             ))
             or any(type(v) not in (int, float) or not math.isfinite(v) or not 0 < v <= m
@@ -190,7 +203,9 @@ def _review_speakers(value: object, voice: VoicevoxVoicePin) -> bool:
     return matches == 1 and selectors == 1
 
 
-def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> dict:
+def _validate_query(
+    value: object, max_bytes: int, *, max_nodes: int = 2048, max_items: int = 256,
+) -> dict:
     """Reject exponential/shared JSON expansion before bounded serialization.
 
     The injected source API is trusted to cap HTTP bytes separately, but a
@@ -228,7 +243,7 @@ def _validate_query(value: object, max_bytes: int, *, max_nodes: int = 2048) -> 
             return
         if type(item) not in (dict, list):
             raise _error("invalid_query")
-        if len(item) > 256 or id(item) in ancestors:
+        if len(item) > max_items or id(item) in ancestors:
             raise _error("invalid_query")
         ancestors.add(id(item))
         try:
@@ -336,7 +351,7 @@ class VoicevoxExecutor(AudioJobExecutor):
         text = job.payload["input"]
         if type(text) is not str or not text or not text.strip():
             raise _error("invalid_request")
-        if len(text) > self._config.max_text_bytes:
+        if len(text) > min(self._config.max_text_bytes, self._config.max_text_chars):
             raise _error("text_exceeded")
         try:
             size = len(text.encode("utf-8"))
@@ -380,6 +395,8 @@ class VoicevoxExecutor(AudioJobExecutor):
                 query = _validate_query(
                     await self._engine_call("audio_query", text=text, speaker=voice.style_id),
                     self._config.max_query_bytes,
+                    max_nodes=self._config.max_query_nodes,
+                    max_items=self._config.max_query_items,
                 )
                 wav = await self._engine_call(
                     "synthesis", query=query, speaker=voice.style_id,

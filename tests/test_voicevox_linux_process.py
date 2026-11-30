@@ -20,7 +20,7 @@ from tsumgi.runtime.providers.voicevox_linux_process import (
     LinuxVoicevoxOwnedProcessControl,
     VoicevoxLinuxLaunchSpec,
     VoicevoxOwnedProcessError,
-    _launch_environment,
+    _prepare_launch,
 )
 from tsumgi.runtime.providers.voicevox_managed import (
     VoicevoxOwnedManagedRuntime,
@@ -102,8 +102,12 @@ async def ready(controller: LinuxVoicevoxOwnedProcessControl, *, seconds=3.0):
             await asyncio.sleep(0.025)
 
 
-@pytest.mark.parametrize("mode", ["valid", "absent", "shared", "symlink", "nonempty", "unsafe_parent"])
-def test_manifest_private_home_fail_closed_without_reusing_or_erasing_state(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    "mode", ["valid", "absent", "shared", "symlink", "foreign_entry", "unsafe_parent", "too_many_live"],
+)
+def test_manifest_private_home_is_a_parent_with_fresh_run_dirs(tmp_path, monkeypatch, mode):
+    import fcntl
+
     parent = tmp_path / "parent"
     parent.mkdir(mode=0o700)
     home = parent / "home"
@@ -117,37 +121,115 @@ def test_manifest_private_home_fail_closed_without_reusing_or_erasing_state(tmp_
         link = parent / "link"
         link.symlink_to(home, target_is_directory=True)
         home = link
-    if mode == "nonempty":
+    if mode == "foreign_entry":
         (home / "prior-state").write_text("keep")
+    held = []
+    if mode == "too_many_live":
+        for index in range(4):
+            live = home / ("run-" + f"{index:032x}")
+            live.mkdir(mode=0o700)
+            fd = os.open(live, os.O_RDONLY | os.O_DIRECTORY)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            held.append(fd)
     monkeypatch.setenv("HOME", "/unrelated-home")
     monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "never-inherit-me")
     plain = VoicevoxLinuxLaunchSpec("/opt/engine/run", ())
-    assert _launch_environment(plain) == {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}
+    assert _prepare_launch(plain) == (
+        {"PATH": "/usr/bin:/bin", "PYTHONNOUSERSITE": "1"}, None, None)
     configured = replace(plain, private_home=str(home))
-    if mode == "valid":
-        assert _launch_environment(configured) == {**_launch_environment(plain), "HOME": str(home)}
-    else:
-        with pytest.raises(VoicevoxOwnedProcessError):
-            _launch_environment(configured)
-    if mode == "nonempty":
+    try:
+        if mode == "valid":
+            env, run, lock = _prepare_launch(configured)
+            try:
+                assert env["HOME"] == run and Path(run).parent == home
+                assert Path(run).name.startswith("run-") and Path(run).stat().st_mode & 0o777 == 0o700
+                assert set(env) == {"PATH", "PYTHONNOUSERSITE", "HOME"}
+            finally:
+                os.close(lock)
+        else:
+            with pytest.raises(VoicevoxOwnedProcessError):
+                _prepare_launch(configured)
+    finally:
+        for fd in held:
+            os.close(fd)
+    if mode == "foreign_entry":
         assert (home / "prior-state").read_text() == "keep"
+    if mode == "too_many_live":
+        assert len(list(home.iterdir())) == 4
 
 
-async def test_preprovisioned_home_reaches_only_owned_synthetic_child(tmp_path, monkeypatch):
+def test_fresh_run_dir_per_start_sweeps_only_dead_run_dirs(tmp_path):
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    dead = home / ("run-" + "a" * 32)
+    (dead / ".local/share/voicevox-engine").mkdir(parents=True, mode=0o700)
+    spec = replace(VoicevoxLinuxLaunchSpec("/opt/engine/run", ()), private_home=str(home))
+    first = _prepare_launch(spec)
+    second_env = None
+    try:
+        assert not dead.exists()  # leftover of a dead instance is swept
+        # A live (locked) run dir is neither swept nor reused.
+        second = _prepare_launch(spec)
+        second_env = second
+        assert second[1] != first[1] and Path(first[1]).is_dir() and Path(second[1]).is_dir()
+    finally:
+        os.close(first[2])
+        if second_env is not None:
+            os.close(second_env[2])
+
+
+async def test_fresh_home_reaches_child_and_is_removed_after_stop_so_restart_works(tmp_path, monkeypatch):
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     code = ("import os\n"
-            f"assert os.environ['HOME'] == {str(home)!r}\n"
-            "assert 'TSUMGI_WORKER_TOKEN' not in os.environ\n" + RUNNER)
+            "home = os.environ['HOME']\n"
+            f"assert os.path.dirname(home) == {str(home)!r}\n"
+            "assert 'TSUMGI_WORKER_TOKEN' not in os.environ\n"
+            "os.makedirs(os.path.join(home, '.local/share/voicevox-engine'))\n" + RUNNER)
     spec, launch, _, _ = setup(tmp_path, runner_code=code)
     controller = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=replace(launch, private_home=str(home)))
     monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "never-inherit-me")
-    nonce = "11111111-1111-4111-8111-111111111111"
-    try:
+    for nonce in ("11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"):
         await controller.launch(config=spec, nonce=nonce)
-        assert (await ready(controller)).launch_nonce == nonce
-    finally:
+        try:
+            assert (await ready(controller)).launch_nonce == nonce
+            assert len(list(home.iterdir())) == 1
+        finally:
+            await controller.stop_owned(nonce=nonce)
+        assert list(home.iterdir()) == []  # restart on the same path is possible
+
+
+async def test_pre_spawn_refusal_is_a_clean_failure_with_nothing_to_stop(tmp_path, monkeypatch):
+    import tsumgi.runtime.providers.voicevox_linux_process as module
+
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "foreign").write_text("x")  # refused before any process exists
+    spec, launch, _, _ = setup(tmp_path)
+    controller = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=replace(launch, private_home=str(home)))
+    nonce = "33333333-3333-4333-8333-333333333333"
+    with pytest.raises(VoicevoxOwnedProcessError):
+        await controller.launch(config=spec, nonce=nonce)
+    assert controller._proc is None
+
+    def forbidden(*_a, **_k):
+        pytest.fail("a pre-spawn refusal must not signal or inspect anything")
+
+    monkeypatch.setattr(module.os, "killpg", forbidden)
+    await controller.stop_owned(nonce=nonce)  # confirms: nothing was ever running
+    assert not controller._aborted
+    # The nonce authority is consumed; a second stop or a foreign nonce fails closed.
+    with pytest.raises(VoicevoxOwnedProcessError):
         await controller.stop_owned(nonce=nonce)
+    # And the controller can launch again once the cause is fixed.
+    (home / "foreign").unlink()
+    monkeypatch.undo()
+    retry = "44444444-4444-4444-8444-444444444444"
+    await controller.launch(config=spec, nonce=retry)
+    try:
+        assert (await ready(controller)).launch_nonce == retry
+    finally:
+        await controller.stop_owned(nonce=retry)
 
 
 @pytest.mark.asyncio
@@ -1296,3 +1378,73 @@ def test_changed_cmdline_is_not_retried(monkeypatch):
     module, reads = _fake_cmdline(monkeypatch, [b"/engine/other\0"])
     assert module._proc_fixed_command(4242, ("/engine/run",)) is False
     assert len(reads) == 1
+
+
+# G1 (#317): the engine opens and closes one socket per HTTP request, so a
+# descriptor can vanish between the /proc/<pid>/fd listing and its readlink.
+# That is an ordinary race, not an identity failure.
+def _readlink_vanishing(monkeypatch, keep_fd):
+    real = os.readlink
+
+    def readlink(path, *args, **kwargs):
+        if Path(path).parent.name == "fd" and Path(path).name != str(keep_fd):
+            raise FileNotFoundError(path)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "readlink", readlink)
+
+
+def test_fd_closed_between_listing_and_readlink_is_not_a_failure(monkeypatch):
+    from tsumgi.runtime.providers.voicevox_linux_process import _process_socket_inodes
+
+    with socket.socket() as probe:
+        inode = int(os.readlink(f"/proc/self/fd/{probe.fileno()}")[8:-1])
+        _readlink_vanishing(monkeypatch, probe.fileno())
+        assert _process_socket_inodes(os.getpid()) == frozenset({inode})
+
+
+def test_vanished_listener_fd_is_still_not_owned(monkeypatch):
+    from tsumgi.runtime.providers.voicevox_linux_process import _process_socket_inodes
+
+    with socket.socket() as probe:
+        inode = int(os.readlink(f"/proc/self/fd/{probe.fileno()}")[8:-1])
+        _readlink_vanishing(monkeypatch, -1)  # every fd vanishes, including the socket
+        assert inode not in _process_socket_inodes(os.getpid())
+
+
+def test_dead_process_and_other_readlink_errors_still_fail(monkeypatch):
+    import subprocess
+
+    from tsumgi.runtime.providers.voicevox_linux_process import (
+        VoicevoxOwnedProcessError,
+        _process_socket_inodes,
+    )
+
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    child.wait()
+    with pytest.raises(VoicevoxOwnedProcessError):
+        _process_socket_inodes(child.pid)
+
+    def denied(path, *args, **kwargs):
+        raise PermissionError(path)
+
+    monkeypatch.setattr(os, "readlink", denied)
+    with pytest.raises(VoicevoxOwnedProcessError):
+        _process_socket_inodes(os.getpid())
+
+
+async def test_runtime_start_refused_before_spawn_is_not_cleanup_uncertain(tmp_path):
+    """#308 D3: a pre-spawn refusal must leave stop()/release() working."""
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / "foreign").write_text("x")
+    cfg, pin, _runner, _ctl = setup(tmp_path)
+    ctl = LinuxVoicevoxOwnedProcessControl(
+        launch_spec=replace(pin, private_home=str(home)), config=cfg
+    )
+    runtime = VoicevoxOwnedManagedRuntime(config=cfg, process=ctl, engine=FakeEngine())
+    with pytest.raises(VoicevoxRuntimeFailure):
+        await runtime.start()
+    assert runtime._cleanup_uncertain is False
+    await runtime.stop()  # raised voicevox_owned_stop_failed before the fix
+    await runtime.release()

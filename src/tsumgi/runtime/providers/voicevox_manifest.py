@@ -159,9 +159,14 @@ class VoicevoxProvider:
             voice_rights_review_sha256=cfg.rights_review_sha256, startup_timeout_seconds=120,
         )
         process = LinuxVoicevoxOwnedProcessControl(config=spec, launch_spec=VoicevoxLinuxLaunchSpec(
-            spec.executable_path, ("--host", "127.0.0.1", "--port", str(cfg.port)),
+            spec.executable_path,
+            ("--host", "127.0.0.1", "--port", str(cfg.port), "--disable_mutable_api"),
             private_home=cfg.private_home,
         ))
         return VoicevoxOwnedManagedRuntime(config=spec, process=process, engine=VoicevoxLoopbackHttpApi(
-            VoicevoxHttpConfig(endpoint, adapter, strict_style_identity=_STYLE),
+            # The HTTP client must not time out before the synthesis it serves:
+            # the 10 s default cut off input above about 150 Japanese characters
+            # on a CPU host (#308 E1). The adapter still bounds the whole call.
+            VoicevoxHttpConfig(endpoint, adapter, strict_style_identity=_STYLE,
+                               request_timeout_seconds=adapter.synthesis_timeout_seconds),
         ))
