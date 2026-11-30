@@ -459,3 +459,23 @@ def test_preflight_plus_real_sweep_with_many_leftovers_and_a_live_instance(confi
         p._remove_run_dir()
     finally:
         os.close(fd)
+
+
+def _info(uid, mode):
+    from types import SimpleNamespace
+    return SimpleNamespace(st_uid=uid, st_mode=mode)
+
+
+@pytest.mark.parametrize("parent,uid,mode,expected", [
+    ("/nix/store", 0, 0o041775, True),   # the real store: root, sticky, group-writable
+    ("/nix/store", 0, 0o041777, False),  # other-writable
+    ("/nix/store", 0, 0o040775, False),  # not sticky
+    ("/nix/store", 1000, 0o041775, False),  # not root-owned
+    ("/nix/var", 0, 0o041775, False),  # only the store itself is accepted
+    ("/nix/store/abc", 0, 0o041775, False),
+    ("/tmp", 0, 0o041777, True),
+    ("/var/tmp", 0, 0o041777, True),
+    ("/tmp", 1000, 0o041777, False),
+])
+def test_sticky_root_parent_accepts_only_the_reviewed_directories(parent, uid, mode, expected):
+    assert manifest._sticky_root_parent(Path(parent), _info(uid, mode)) is expected
