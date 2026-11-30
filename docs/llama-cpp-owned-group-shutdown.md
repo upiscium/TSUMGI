@@ -211,3 +211,34 @@ controls must be reviewed before any source integration or deploy.
 12K production promotion and the separately authorized physical
 Worker stop/restore are still blocked. The source-only tests do not
 constitute real GPU/driver evidence.
+
+
+## R11: cancelled ManagedRuntime startup after spawning a model (2026-11-06)
+
+A second independent read-only OpenCode/GPT-6 Astra fast review of
+`d5286a62a293926e51f24209d7ee28abfcf2ea5e` confirmed the
+bounded `setpgid()` and Ready fixes, retained the two architectural
+P1 blockers under #240, and found a new **P2**: cancellation during
+an awaited model/decision readiness call bypassed
+`LlamaCppManagedRuntime.start()`'s `except Exception` handler
+(`asyncio.CancelledError` is not an `Exception`), potentially
+leaving the newly started native process alive without invoking stop.
+
+The Managed Runtime now handles cancellation explicitly after a
+successful new launch. It synchronously requests the underlying
+owned-controller `shutdown_incomplete` fence **before awaiting any
+cleanup**, then invokes its existing bounded `stop()`. A second
+cancellation can interrupt the cleanup, but cannot silently authorize
+a new GPU launch: the fail-closed fence remains. Successful cleanup
+clears the fence only after verified owned-group termination.
+
+Two synthetic tests first failed on the prior code: one tests normal
+cancellation while model discovery is blocked, and the other cancels
+again during a blocked stop and verifies that READY/start are denied.
+These tests run without any real model or GPU. They do not solve
+non-atomic `/proc` enumeration, recycled group IDs or `setsid()`
+escape; #240 remains the mandatory containment dependency.
+
+The second review report is retained on Adam at
+`~/.local/state/tsumgi-review/issue-237/pr238-d5286a62a293-astra-fast.txt`.
+Neither review is a GitHub APPROVE event or physical Worker acceptance.

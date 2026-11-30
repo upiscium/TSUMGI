@@ -1195,10 +1195,15 @@ class FakeProcess:
         self._running = True
         self.api.reachable = True
 
+    def fence_shutdown(self) -> None:
+        if self._running:
+            self.shutdown_incomplete = True
+
     async def stop(self) -> None:
         self.stops += 1
         self._running = False
         self.api.reachable = False
+        self.shutdown_incomplete = False
 
 
 @pytest.mark.asyncio
@@ -2339,3 +2344,88 @@ async def test_managed_decision_runtime_requires_native_decision_model() -> None
         {"decision.system_one"}
     )
     await runtime.stop()
+
+class _GatedManagedStartupApi(FakeApi):
+    def __init__(self):
+        super().__init__(reachable=False)
+        self.lookup_started = asyncio.Event()
+        self.lookup_release = asyncio.Event()
+
+    async def models(self) -> tuple[str, ...]:
+        self.lookup_started.set()
+        await self.lookup_release.wait()
+        return await super().models()
+
+
+def _managed_startup_race_fixture(api, process) -> LlamaCppManagedRuntime:
+    return LlamaCppManagedRuntime(
+        api=api,
+        process=process,
+        context=context(),
+        model_ref="/models/qwen.gguf",
+        model_alias="astrumweaver",
+        startup_timeout_seconds=2.0,
+        launch_policy=LlamaCppLaunchPolicy(
+            gpu_layers="auto", split_mode=LlamaCppSplitMode.NONE,
+            fit=True, tensor_split=None, fit_target_mb=None,
+            main_gpu=0, cpu_moe=False, n_cpu_moe=None, n_cpu_ffn=None,
+        ),
+    )
+
+
+@pytest.mark.asyncio
+async def test_cancelled_managed_start_after_spawn_stops_owned_process():
+    api = _GatedManagedStartupApi()
+    process = FakeProcess(api)
+    runtime = _managed_startup_race_fixture(api, process)
+    task = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(api.lookup_started.wait(), timeout=3)
+    assert process.starts == 1 and process.running
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=3)
+    assert process.stops == 1
+    assert not process.running
+    assert not process.shutdown_incomplete
+
+
+@pytest.mark.asyncio
+async def test_double_cancel_managed_start_keeps_failed_cleanup_fenced():
+    api = _GatedManagedStartupApi()
+
+    class BlockingStop(FakeProcess):
+        def __init__(self, api):
+            super().__init__(api)
+            self.cleanup_entered = asyncio.Event()
+            self.cleanup_release = asyncio.Event()
+
+        async def stop(self):
+            self.cleanup_entered.set()
+            await self.cleanup_release.wait()
+            await super().stop()
+            self.shutdown_incomplete = False
+
+    process = BlockingStop(api)
+    runtime = _managed_startup_race_fixture(api, process)
+    task = asyncio.create_task(runtime.start())
+    await asyncio.wait_for(api.lookup_started.wait(), timeout=3)
+    try:
+        task.cancel()
+        await asyncio.wait_for(process.cleanup_entered.wait(), timeout=3)
+        assert process.running and process.shutdown_incomplete
+        status = await runtime.health()
+        assert status.state is RuntimeHealthState.FAILED
+        assert not status.ready
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, timeout=3)
+        assert process.running and process.shutdown_incomplete
+        with pytest.raises(RuntimeError, match="shutdown has not completed"):
+            await runtime.start()
+    finally:
+        process.cleanup_release.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await process.stop()  # Synthetic fixture only.

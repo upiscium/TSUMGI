@@ -640,6 +640,11 @@ class LlamaCppSubprocessController:
     def shutdown_incomplete(self) -> bool:
         return self._stop_incomplete
 
+    def fence_shutdown(self) -> None:
+        """Deny another native GPU launch before an awaited cleanup begins."""
+        if self._process is not None or self._launch_task is not None:
+            self._stop_incomplete = True
+
     def command(self) -> tuple[str, ...]:
         parsed = urlsplit(self.base_url)
         assert parsed.hostname is not None
@@ -1864,6 +1869,13 @@ class LlamaCppManagedRuntime(ManagedRuntime):
             self.process, LlamaCppSubprocessController
         ) else bool(getattr(self.process, "shutdown_incomplete", False))
 
+    def _fence_failed_start_before_cleanup(self) -> None:
+        # This must be synchronous: a second CancelledError can interrupt
+        # the awaited stop before it acquires its internal lifecycle lock.
+        fence = getattr(self.process, "fence_shutdown", None)
+        if callable(fence):
+            fence()
+
     async def start(self) -> None:
         if self._closed:
             raise RuntimeError("llama.cpp runtime has already been released")
@@ -1919,8 +1931,17 @@ class LlamaCppManagedRuntime(ManagedRuntime):
                 raise RuntimeError("owned llama.cpp shutdown has not completed")
             if not self.process.running:
                 raise RuntimeError("llama.cpp owned process exited before readiness")
+        except asyncio.CancelledError:
+            if started_here:
+                self._fence_failed_start_before_cleanup()
+                # Source-only bounded owned-process cleanup; if another
+                # cancellation interrupts it, the fence is already held.
+                with contextlib.suppress(Exception):
+                    await self.process.stop()
+            raise
         except Exception:
             if started_here:
+                self._fence_failed_start_before_cleanup()
                 with contextlib.suppress(Exception):
                     await self.process.stop()
             raise
