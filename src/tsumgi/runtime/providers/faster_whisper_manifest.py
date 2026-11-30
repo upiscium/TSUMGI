@@ -61,13 +61,26 @@ def _absolute(value: object) -> bool:
         return False
 
 
+def _sticky_root_parent(parent: Path, info: os.stat_result) -> bool:
+    """A root-owned sticky directory in which other users cannot rename our entries.
+
+    ``/tmp`` and ``/var/tmp`` as before. ``/nix/store`` (mode 1775, group
+    ``nixbld``) is accepted only when it is root-owned, sticky and not
+    other-writable: its entries are immutable store paths, and a Worker started
+    from the Nix package must be able to trust its own provider source (#328 P1).
+    """
+    if info.st_uid != 0 or not info.st_mode & stat.S_ISVTX:
+        return False
+    return (str(parent) in ("/tmp", "/var/tmp")
+            or (str(parent) == "/nix/store" and not info.st_mode & 0o002))
+
+
 def _trusted(path: Path) -> os.stat_result:
     if str(path.resolve(strict=True)) != str(path):
         raise _invalid()
     for parent in path.parents:
         info = parent.lstat()
-        sticky = (str(parent) in ("/tmp", "/var/tmp") and info.st_uid == 0
-                  and info.st_mode & stat.S_ISVTX)
+        sticky = _sticky_root_parent(parent, info)
         if (not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, os.geteuid())
                 or (info.st_mode & 0o022 and not sticky)):
             raise _invalid()
