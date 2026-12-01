@@ -1,4 +1,4 @@
-"""Validate the v0.5.1 RC tier while preserving historical release evidence."""
+"""Validate the v0.5.1 GA tier while preserving historical release evidence."""
 import re
 import hashlib
 import tomllib
@@ -6,10 +6,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT_VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
-# Only the v0.5.1 RC is accepted for the current source.
+# Only the v0.5.1 GA is accepted for the current source: a metadata-only promotion of v0.5.1-rc.1.
 # A GA promotion must be reviewed separately before adding stable metadata.
 EXPECTED_NIX_VERSION_BY_PYTHON = {
-    "0.5.1rc1": "0.5.1pre1",
+    "0.5.1": "0.5.1",
 }
 assert PROJECT_VERSION in EXPECTED_NIX_VERSION_BY_PYTHON, PROJECT_VERSION
 CURRENT_NIX_VERSION = EXPECTED_NIX_VERSION_BY_PYTHON[PROJECT_VERSION]
@@ -109,9 +109,9 @@ def _assert_current_nix_product_attributes(path: str, data: str) -> None:
 def test_rc_candidate_product_versions_align_across_python_and_nix() -> None:
     project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
     assert project["name"] == "tsumgi"
-    assert project["version"] == "0.5.1rc1"
+    assert project["version"] == "0.5.1"
     assert project["version"] == PROJECT_VERSION
-    assert re.fullmatch(r"0\.5\.1rc1", project["version"])
+    assert re.fullmatch(r"0\.5\.1", project["version"])
     for path in EXPECTED_NIX_PRODUCT_ATTRIBUTES:
         _assert_current_nix_product_attributes(path, (ROOT / path).read_text())
     assert (ROOT / "src/tsumgi").is_dir()
@@ -333,6 +333,7 @@ def test_v013_ga_notes_and_rc_history_remain_historical_releases() -> None:
         "docs/releases/v0.4.5.md": "49c11edf1c325e4c9243c779ccdc862ce57c4d50670d50e4d00252476744e638",
         "docs/releases/v0.5.0-rc.1.md": "0020c0485c736ec002fa3a11cc8cf0cb576fca5e79b44fb5e1afaff445993ba4",
         "docs/releases/v0.5.0.md": "2c0a10887398a71f34e999ad6362ae9a4c77278cc1ea88db212e64a426fc72ae",
+        "docs/releases/v0.5.1-rc.1.md": "0cf4161a44ac520f7a7233605914c46444e5d01f184467cd32ea05836fe2a418",
     }
     for path, digest in frozen_docs.items():
         assert hashlib.sha256((ROOT / path).read_bytes()).hexdigest() == digest, path
@@ -658,21 +659,32 @@ def test_v050_ga_notes_remain_a_historical_release() -> None:
     assert "docs/releases/v0.5.0.md" in readme
 
 
-def test_v051_rc_notes_match_metadata_and_state_no_schema_step() -> None:
+def test_v051_rc_notes_remain_a_historical_candidate() -> None:
     rc = (ROOT / "docs/releases/v0.5.1-rc.1.md").read_text()
     readme = (ROOT / "README.md").read_text()
-    flat = " ".join(rc.split())
-    assert PROJECT_VERSION == "0.5.1rc1" and CURRENT_NIX_VERSION == "0.5.1pre1"
     assert "| Git tag | `v0.5.1-rc.1`" in rc
-    assert f"`tsumgi=={PROJECT_VERSION}`" in rc
-    assert f"`{CURRENT_NIX_VERSION}`" in rc
-    assert "Published `v0.5.0`" in rc
-    for name in ("#351", "#310", "recycle_after_jobs", "recovering"):
+    assert "`tsumgi==0.5.1rc1`" in rc and "`0.5.1pre1`" in rc
+    for name in ("#351", "#310", "recycle_after_jobs"):
         assert name in rc, name
+    assert "docs/releases/v0.5.1-rc.1.md" in readme  # kept as history
+
+
+def test_v051_ga_notes_match_metadata_and_promote_rc1_unchanged() -> None:
+    ga = (ROOT / "docs/releases/v0.5.1.md").read_text()
+    readme = (ROOT / "README.md").read_text()
+    flat = " ".join(ga.split())
+    assert PROJECT_VERSION == "0.5.1" and CURRENT_NIX_VERSION == "0.5.1"
+    assert "| Git tag | `v0.5.1` " in ga
+    assert "`tsumgi==0.5.1`" in ga
+    assert "| Nix Control, Worker, Installer and Integration | `0.5.1` |" in ga
+    assert "Published `v0.5.0`" in ga
+    # GA is a metadata-only promotion of the published rc.1 source.
+    assert "26aff56" in ga and "version-and-release-metadata-only" in flat
+    for name in ("#351", "#310", "recycle_after_jobs", "recovering"):
+        assert name in ga, name
     assert "no schema change" in flat.lower()
     assert "No audio engine is qualified" in flat
     assert "does not update any running service" in flat
-    assert "SHA256SUMS" in rc
-    assert "docs/releases/v0.5.1-rc.1.md" in readme
-    # The published stable line stays v0.5.0 until GA is promoted.
-    assert "> **Published stable release:** [v0.5.0]" in readme
+    assert "SHA256SUMS" in ga
+    assert "> **Published stable release:** [v0.5.1]" in readme
+    assert "docs/releases/v0.5.1.md" in readme
