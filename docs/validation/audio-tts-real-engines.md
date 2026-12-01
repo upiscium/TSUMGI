@@ -158,6 +158,8 @@ direct inference (the repository child cannot run on GPU, see S7).
 
 > **Update (#310):** S1, S2, S4, S5 and S8 and the Style-Bert child part of D4 are resolved, see [Style-Bert-VITS2 support](audio-stylebert-support.md); S3 and S6 are documented and S7 is out of scope.
 
+> **Update (#309):** D6 is documented as a user-side risk (the preview already requires an acknowledgement) and D7 is resolved by a reviewed version and voice policy in discovery, see the addendum of [the R4-C0 authority note](../design/voicevox-external-r4c0-authority.md).
+
 ### Described only (not changed)
 
 * **D2: the declared input limit does not match what the adapter accepts.**
