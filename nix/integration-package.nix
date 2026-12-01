@@ -2,7 +2,7 @@
 
 stdenvNoCC.mkDerivation {
   pname = "tsumgi-integration";
-  version = "0.4.1pre1";
+  version = "0.4.1";
 
   src = ../.;
   dontBuild = true;
