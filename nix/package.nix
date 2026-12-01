@@ -13,7 +13,7 @@ let
 in
 python312Packages.buildPythonPackage {
   pname = "tsumgi";
-  version = "0.4.3pre1";
+  version = "0.4.3";
   pyproject = true;
 
   src = lib.cleanSourceWith {
