@@ -281,6 +281,24 @@ async def main(kind):
                         cer=None if c is None else round(c, 3), exact=(c == 0.0), gpu_peak_mib=sampler.peak)
             OUT["cer_mean"] = round(sum(cers) / max(1, len(cers)), 4)
             OUT["rtf"] = round(rtf_n / max(1e-9, rtf_d), 4)
+        if os.environ.get("PROBE_CANCEL") and kind in ("tts", "jvnv"):
+            body = {"model": MODEL_ID[kind], "voice": VOICE_ID[kind], "response_format": "wav"}
+            for rnd in range(int(os.environ["PROBE_CANCEL"])):
+                t0 = time.time()
+                task2 = asyncio.create_task(cl.post("/v1/audio/speech", headers=hdr, json={**body, "input": SENTENCES[7]}))
+                await asyncio.sleep(1.5)
+                task2.cancel()  # a client that gives up mid-inference
+                await asyncio.gather(task2, return_exceptions=True)
+                log("cancel_sent", round=rnd)
+                recovered = None
+                for attempt in range(120):
+                    r = await cl.post("/v1/audio/speech", headers=hdr, json={**body, "input": SENTENCES[0]})
+                    if r.status_code == 200:
+                        recovered = round(time.time() - t0, 2)
+                        break
+                    await asyncio.sleep(1)
+                log("after_cancel", round=rnd, recovered_seconds=recovered, attempts=attempt + 1,
+                    last_status=r.status_code)
         lat.sort()
         if lat:
             OUT["latency_p50"] = round(lat[len(lat) // 2], 3)

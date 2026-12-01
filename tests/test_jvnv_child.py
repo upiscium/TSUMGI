@@ -115,5 +115,16 @@ class RunnerTests(unittest.TestCase):
                 child._offline_io(event, ())
 
 
+
+class LibraryLoggingTests(unittest.TestCase):
+    def test_native_loader_removes_every_library_log_handler(self):
+        # #310 S8: the Style-Bert library logs the request text at INFO; the native loader must
+        # drop its handlers (checked on the real engine; the source is pinned here).
+        import inspect
+        source = inspect.getsource(child._native_loader)
+        self.assertIn("logger.remove()", source)
+        self.assertLess(source.index("TTSModel"), source.index("logger.remove()"))
+
+
 if __name__ == "__main__":
     unittest.main()

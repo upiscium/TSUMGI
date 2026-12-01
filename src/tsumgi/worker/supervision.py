@@ -59,6 +59,16 @@ class RuntimeHealthSupervisor:
         self._valid_until = 0.0
         self._reason: str | None = None
         self._probe_lock = asyncio.Lock()
+        # Opt-in bounded recovery (#310 S5). Only a runtime that declares a positive
+        # `recovery_window_seconds`, after it was READY once, may report STARTING with
+        # metadata `recovering: True`; claims pause for at most that window and the
+        # failure is not latched. Every other non-READY health still latches.
+        window = getattr(runtime, "recovery_window_seconds", 0)
+        self._recovery_window = (
+            float(window) if type(window) in (int, float) and math.isfinite(window) and window > 0 else 0.0
+        )
+        self._ever_ready = False
+        self._recovering_since: float | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
 
@@ -127,9 +137,24 @@ class RuntimeHealthSupervisor:
                         self._fail("health_timeout")
                     elif not isinstance(health, RuntimeHealth):
                         self._fail("health_invalid")
+                    elif (
+                        health.state is RuntimeHealthState.STARTING and health.ready is False
+                        and self._recovery_window and self._ever_ready
+                        and health.metadata.get("recovering") is True
+                    ):
+                        now = time.monotonic()
+                        if self._recovering_since is None:
+                            self._recovering_since = now
+                            _LOG.warning("Runtime is recovering; claims paused for at most %.0f s", self._recovery_window)
+                        if now - self._recovering_since > self._recovery_window:
+                            self._fail("health_recovery_timeout", self._provider_code(health.detail))
+                        else:
+                            self._valid_until = 0.0  # pause claims, do not latch
                     elif health.state is not RuntimeHealthState.READY or health.ready is not True:
                         self._fail("health_not_ready", self._provider_code(health.detail))
                     else:
+                        self._ever_ready = True
+                        self._recovering_since = None
                         self._valid_until = started + self.interval_seconds + self.timeout_seconds
         except TimeoutError:
             self._fail("health_timeout")
