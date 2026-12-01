@@ -5,7 +5,7 @@ let
 
   migrations = stdenvNoCC.mkDerivation {
     pname = "tsumgi-control-assets";
-    version = "0.4.3pre1";
+    version = "0.4.3";
     src = ../.;
     dontBuild = true;
     installPhase = ''
@@ -15,7 +15,7 @@ let
   };
 in
 buildEnv {
-  name = "tsumgi-control-support-0.4.3pre1";
+  name = "tsumgi-control-support-0.4.3";
   paths = [
     controlCli
     migrations
