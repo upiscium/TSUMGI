@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from urllib.parse import urlsplit
 from uuid import UUID
@@ -29,6 +29,46 @@ _VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,127}\Z")
 
 def _invalid() -> ValueError:
     return ValueError("VOICEVOX discovery config is invalid")
+
+
+def _uuid(value: object) -> bool:
+    if type(value) is not str:
+        return False
+    try:
+        parsed = UUID(value)
+    except (ValueError, TypeError, AttributeError):
+        return False
+    return parsed.int != 0 and str(parsed) == value
+
+
+@dataclass(frozen=True, slots=True)
+class VoicevoxEnginePolicy:
+    """Reviewed identity an observed engine must show before anything is built on it (#309 D7).
+
+    Neither field proves process ownership or the bytes of the engine; they only refuse a server
+    that is plainly not the reviewed one: another version, or a catalog without the reviewed voice.
+    """
+
+    versions: frozenset
+    required_styles: tuple  # ((speaker_uuid, style_id), ...), each must be present
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.versions) is not frozenset or not self.versions
+            or any(type(v) is not str or _VERSION.fullmatch(v) is None for v in self.versions)
+            or type(self.required_styles) is not tuple
+            or any(
+                type(pair) is not tuple or len(pair) != 2 or not _uuid(pair[0])
+                or type(pair[1]) is not int for pair in self.required_styles
+            )
+        ):
+            raise _invalid()
+
+
+# The engine and voice of the managed provider (voicevox_manifest: _VERSION, _PIN); a test pins equality.
+REVIEWED_POLICY = VoicevoxEnginePolicy(
+    frozenset({"0.26.2"}), (("388f246b-8c41-4ac1-8e2d-5d79f3ff56d9", 3),),
+)
 
 
 class VoicevoxDiscoveryStatus(str, Enum):
@@ -47,6 +87,8 @@ class VoicevoxDiscoveryConfig:
     enabled: bool = False
     endpoint: str = _DEFAULT_ENDPOINT
     timeout_seconds: float = 2.0
+    # Evaluated when a config is built, so a deployment-wide decision is one module value.
+    policy: VoicevoxEnginePolicy = field(default_factory=lambda: REVIEWED_POLICY)
 
     def __post_init__(self) -> None:
         if type(self.enabled) is not bool:
@@ -56,6 +98,8 @@ class VoicevoxDiscoveryConfig:
             # private parameters, and no network access.
             return
         if type(self.endpoint) is not str:
+            raise _invalid()
+        if type(self.policy) is not VoicevoxEnginePolicy:
             raise _invalid()
         try:
             parsed = urlsplit(self.endpoint)
@@ -119,14 +163,12 @@ class _EndpointAbsent(Exception):
     pass
 
 
-def _uuid(value: object) -> bool:
-    if type(value) is not str:
-        return False
-    try:
-        parsed = UUID(value)
-    except (ValueError, TypeError, AttributeError):
-        return False
-    return parsed.int != 0 and str(parsed) == value
+class _UnreviewedVersion(Exception):
+    pass
+
+
+class _ReviewedVoiceMissing(Exception):
+    pass
 
 
 def _catalog(
@@ -244,15 +286,29 @@ class VoicevoxDiscoveryProbe:
                     version = await self._get_json("/version", max_bytes=_VERSION_LIMIT)
                     if type(version) is not str or _VERSION.fullmatch(version) is None:
                         raise ValueError("invalid version")
+                    if version not in self._config.policy.versions:
+                        # A foreign or other-version server is refused before its catalog is read.
+                        raise _UnreviewedVersion()
                     speakers = await self._get_json(
                         "/speakers", max_bytes=_SPEAKERS_LIMIT
                     )
                     snapshot = _catalog(version, speakers, self._config.endpoint)
+                    present = {(s.speaker_uuid, s.style_id) for s in snapshot.styles}
+                    if not set(self._config.policy.required_styles) <= present:
+                        raise _ReviewedVoiceMissing()
         except asyncio.CancelledError:
             raise
         except _EndpointAbsent:
             return VoicevoxDiscoveryResult(
                 VoicevoxDiscoveryStatus.ABSENT, "endpoint_unreachable"
+            )
+        except _UnreviewedVersion:
+            return VoicevoxDiscoveryResult(
+                VoicevoxDiscoveryStatus.INCOMPATIBLE, "unreviewed_version"
+            )
+        except _ReviewedVoiceMissing:
+            return VoicevoxDiscoveryResult(
+                VoicevoxDiscoveryStatus.INCOMPATIBLE, "reviewed_voice_missing"
             )
         except TimeoutError:
             return VoicevoxDiscoveryResult(

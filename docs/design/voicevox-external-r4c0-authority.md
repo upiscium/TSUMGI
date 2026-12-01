@@ -110,3 +110,24 @@ The following authoritative paths must also re-check E and associated lease/stat
 | Release | No R4-C automatic activation | Separate human Ready/Merge for source, R4-D live engine/rights/privacy and explicit operational grant |
 
 **Not resolved by this document:** actual backend authorization/proof transport, numerical TTL, topology/process packaging, schema/migration, measured failover, and whether CPU capacity is truly sufficient. Those belong to later separately gated slices; absence of these values MUST NOT be silently treated as production defaults.
+
+## Addendum (#309): engine log and the reviewed identity
+
+**D6 — the user's engine logs the request text.** The stock VOICEVOX engine writes each
+`/audio_query?text=...` URL, percent-encoded, to its own log. In attach mode that log belongs to the
+user, not to TSUMGI (the owned managed mode discards the engine's output). Decision: this is a
+**user-side risk, documented here**, not something TSUMGI can control. The only source path that sends
+text to an attached engine, the local preview (`voicevox_local_preview`), already refuses to start
+unless the operator passes `--accept-native-text-url-logging`; discovery and the external runtime send
+no text at all (`/version` and `/speakers` only). Any future admission design must keep that
+acknowledgement, or refuse when the engine log cannot be controlled.
+
+**D7 — identity and version authority.** Discovery no longer reports `compatible_observed` for any
+well-formed server. `VoicevoxDiscoveryConfig.policy` (default `REVIEWED_POLICY`) names the reviewed
+engine versions (`0.26.2`, the managed provider's pin) and the reviewed voice that must be present
+(speaker `388f246b-8c41-4ac1-8e2d-5d79f3ff56d9`, style `3`). A server with another version is
+`incompatible` (`unreviewed_version`) before its catalog is read; the right version without the
+reviewed voice is `incompatible` (`reviewed_voice_missing`). A test pins the policy to the managed
+provider's constants. This is a refusal of a plainly wrong server, **not** an attestation: a server
+that reports the reviewed version and voice can still be something else, and the observed digest is
+still not process or byte identity. Admission, ownership and epoch fencing stay as specified above.
