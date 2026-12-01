@@ -38,7 +38,7 @@ PYTHON_VERSION = ".".join(map(str, PYTHON))
 _MAX_FRAME = (2 << 20) + 4096
 _MAX_WAV = 1 << 20
 _MAX_TEXT = 16 << 10
-_CHILD_PATH = Path(__file__).with_name("faster_whisper_child.py")
+_CHILD_PATH = Path(__file__).resolve().with_name("faster_whisper_child.py")
 RUN_DIR = re.compile(r"run-[0-9a-f]{32}\Z")
 MAX_RUN_DIRS = 16
 
