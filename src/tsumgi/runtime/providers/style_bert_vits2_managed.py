@@ -17,7 +17,7 @@ import shutil
 import signal
 import stat
 import struct
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -124,6 +124,9 @@ class StyleBertOwnedRuntimeSpec:
     boot_timeout_seconds: float = 3.0
     inference_timeout_seconds: float = 3.0
     stop_timeout_seconds: float = 2.0
+    # Planned child replacement after this many successful jobs (0 = never). The child's memory
+    # grows without a plateau (#310), so a long-running Worker bounds it by recycling.
+    recycle_after_jobs: int = 0
     jvnv_inputs: JvnvInputs | None = None
 
     def __post_init__(self) -> None:
@@ -197,6 +200,9 @@ class StyleBertOwnedRuntimeSpec:
         else:
             raise _bad_config()
         if "audio.synthesize" not in self.worker.capabilities:
+            raise _bad_config()
+        if (type(self.recycle_after_jobs) is not int
+                or not 0 <= self.recycle_after_jobs <= 100_000):
             raise _bad_config()
         for value, maximum in (
             (self.boot_timeout_seconds, 120),
@@ -385,14 +391,19 @@ class _QualifiedStyleBertExecutor(StyleBertVits2Executor):
         {"audio.synthesize": frozenset({"ja", "wav"})}
     )
 
-    def __init__(self, *, config, api, active: Callable[[], bool]) -> None:
+    def __init__(self, *, config, api, active: Callable[[], bool],
+                 after_success: Callable[[], Awaitable[None]] | None = None) -> None:
         super().__init__(config=config, api=api)
         self._active = active
+        self._after_success = after_success
 
     async def execute_audio(self, job, media):
         if not self._active():
             raise StyleBertRuntimeFailure("stylebert_runtime_not_ready")
-        return await super().execute_audio(job, _ReadyBoundMedia(media, self._active))
+        result = await super().execute_audio(job, _ReadyBoundMedia(media, self._active))
+        if self._after_success is not None:
+            await self._after_success()  # only after the reply is staged
+        return result
 
 
 class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
@@ -419,6 +430,7 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         # replaced; the supervisor pauses claims for this window instead of latching.
         self._recovering = False
         self._recovery_failures = 0
+        self._jobs_since_boot = 0
         self.recovery_window_seconds = config.boot_timeout_seconds + config.stop_timeout_seconds + 5
         self._executor = _QualifiedStyleBertExecutor(
             config=config.adapter,
@@ -426,6 +438,7 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
             active=lambda: (
                 self._state is RuntimeHealthState.READY and not self._released
             ),
+            after_success=self._recycle_if_due,
         )
 
     def _health(
@@ -660,14 +673,13 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
                     ):
                         raise StyleBertRuntimeFailure("stylebert_process_lost")
                     self._recovery_failures = 0
-                    return (
-                        wav  # Existing adapter validates canonical PCM16 before stage.
-                    )
+                    self._jobs_since_boot += 1
             except BaseException as error:
                 await self._recover_child()
                 if not isinstance(error, Exception):
                     raise
                 raise StyleBertRuntimeFailure("stylebert_inference_failed") from None
+            return wav  # Existing adapter validates canonical PCM16 before stage.
 
     async def _latch_failed(self, code: str) -> None:
         self._fail(code)
@@ -703,7 +715,33 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
             return
         self._startup = asyncio.create_task(self._recovered_boot())
 
+    async def _recycle_if_due(self) -> None:
+        limit = self._config.recycle_after_jobs
+        if limit and self._jobs_since_boot >= limit:
+            await self._recycle_child()
+
+    async def _recycle_child(self) -> None:
+        """Planned replacement of the child after `recycle_after_jobs` successful jobs.
+
+        Same bounded window as failure recovery, but not a failure: the failure count is untouched
+        and the reply already read is still returned. A cleanup that cannot be proven latches
+        FAILED exactly as in `_recover_child`.
+        """
+        if self._released or self._state is not RuntimeHealthState.READY:
+            return
+        self._state = RuntimeHealthState.STARTING
+        self._recovering = True
+        self._failed_detail = None
+        try:
+            await self._stop_owned()
+        except Exception:  # noqa: BLE001 - never respawn on an uncertain cleanup
+            self._recovering = False
+            self._fail("stylebert_cleanup_uncertain")
+            return
+        self._startup = asyncio.create_task(self._recovered_boot())
+
     async def _recovered_boot(self) -> None:
+        self._jobs_since_boot = 0  # a fresh child starts with fresh memory
         try:
             await self._bootstrap()  # latches FAILED itself when the new child is not READY
         except Exception:  # noqa: BLE001
