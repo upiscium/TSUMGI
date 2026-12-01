@@ -156,6 +156,8 @@ direct inference (the repository child cannot run on GPU, see S7).
   source bundle digest in the serving declaration changes with this edit, so a
   new reviewed serving revision is needed.
 
+> **Update (#310):** S1, S2, S4, S5 and S8 and the Style-Bert child part of D4 are resolved, see [Style-Bert-VITS2 support](audio-stylebert-support.md); S3 and S6 are documented and S7 is out of scope.
+
 ### Described only (not changed)
 
 * **D2: the declared input limit does not match what the adapter accepts.**
