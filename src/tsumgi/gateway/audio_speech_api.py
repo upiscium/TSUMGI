@@ -26,7 +26,7 @@ from ..control.repository import (
 )
 from .audio import AudioGatewayError, AudioProfileCatalog, SPEECH_OPERATION_SCHEMA
 from .audio_ingress import AudioIngressLimits, _check_wav, parse_speech_ingress
-from .audio_voice_api import _TOKEN, _require_voice_client
+from .audio_voice_api import audio_client_gate
 
 
 def _error(code: str, status: int) -> AudioGatewayError:
@@ -346,9 +346,7 @@ def create_audio_speech_router(
     ingress_limits: AudioIngressLimits, limits: AudioSpeechLimits,
 ) -> APIRouter:
     """Fail closed at construction; no configuration loading or implicit mount."""
-    if (ClientAuthMode(client_auth) is not ClientAuthMode.BEARER
-            or type(client_token) is not str or _TOKEN.fullmatch(client_token) is None):
-        raise ValueError("audio speech requires bearer authentication")
+    gate = audio_client_gate(client_auth, client_token, "audio speech")
     if type(catalog) is not AudioProfileCatalog:
         raise ValueError("audio speech requires reviewed catalog")
     reviewed = AudioProfileCatalog.from_dict(catalog.to_dict())
@@ -379,7 +377,7 @@ def create_audio_speech_router(
     async def speech(request: Request) -> Response:
         headers = {"Cache-Control": "no-store"}
         try:
-            _require_voice_client(request, client_token)
+            gate(request)
             if request.scope.get("query_string", b""):
                 raise _error("unsupported_query", 400)
             data = await service.complete(request, reviewed, ingress_limits)

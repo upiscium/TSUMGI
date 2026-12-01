@@ -216,7 +216,7 @@ async def test_bearer_scheme_is_case_insensitive_and_model_is_exact(catalog):
 
 
 @pytest.mark.parametrize("mode,token", [
-    (ClientAuthMode.NONE, TOKEN), ("none", TOKEN), ("invalid-private-mode", TOKEN),
+    ("invalid-private-mode", TOKEN),
     (ClientAuthMode.BEARER, None), (ClientAuthMode.BEARER, ""),
     (ClientAuthMode.BEARER, "private token"), (ClientAuthMode.BEARER, "秘密"),
 ])
@@ -225,8 +225,16 @@ def test_factory_refuses_permissive_or_invalid_auth(catalog, mode, token):
         create_audio_voice_router(catalog, client_auth=mode, client_token=token)
     assert str(error.value) in {
         "audio voice catalog requires bearer authentication",
-        "audio voice catalog requires a valid bearer token",
+        "audio voice catalog requires a client authentication mode",
     }
+
+
+@pytest.mark.parametrize("mode", [ClientAuthMode.NONE, "none"])
+def test_none_mode_takes_no_token_and_a_token_is_refused(catalog, mode):
+    """Issue #53: open like the other gateways; a token would imply protection that is not there."""
+    assert create_audio_voice_router(catalog, client_auth=mode, client_token=None) is not None
+    with pytest.raises(ValueError, match="takes no token"):
+        create_audio_voice_router(catalog, client_auth=mode, client_token=TOKEN)
 
 
 @pytest.mark.parametrize("field,value", [("voices", ()), ("backend_kind", "private-unsupported")])

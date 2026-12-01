@@ -306,14 +306,18 @@ async def test_incomplete_content_length_fails_before_artifact_staging():
     assert exc.value.detail == "incomplete audio output"
 
 
-def test_audio_output_requires_authentication_even_with_opt_in(tmp_path):
+def test_audio_output_follows_the_site_client_auth_mode(tmp_path):
+    """Issue #53: under client_auth=none the audio channels are allowed and anonymous like jobs."""
     from tsumgi.control.auth import ClientAuthMode
     env = new_env(tmp_path)
-    with pytest.raises(ValueError, match="client bearer authentication"):
-        create_app(
-            env.repo, client_token=None, worker_token="worker-secret",
-            client_auth=ClientAuthMode.NONE, audio_output_channel=env.channel,
-        )
+    app = create_app(
+        env.repo, client_token=None, worker_token="worker-secret",
+        client_auth=ClientAuthMode.NONE, audio_output_channel=env.channel,
+    )
+    assert "/v1/jobs/{job_id}/audio/output/{artifact_id}" in app.openapi()["paths"]
+    with pytest.raises(ValueError, match="client_token is required"):
+        create_app(env.repo, client_token=None, worker_token="worker-secret",
+                   client_auth=ClientAuthMode.BEARER, audio_output_channel=env.channel)
 
 
 @pytest.mark.asyncio

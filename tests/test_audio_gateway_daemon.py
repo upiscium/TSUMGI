@@ -295,11 +295,33 @@ async def test_audio_requires_dedicated_bearer_independently_of_control(env, mon
     assert not env.repository.list_jobs()
 
 
-def test_enabled_none_control_auth_fails_before_spool_allocation(env):
-    with pytest.raises(RuntimeError, match="audio_gateway requires control.client_auth=bearer"):
-        env.build(control_auth="none")
+def test_audio_under_none_control_auth_is_open_like_the_other_gateways(env, monkeypatch):
+    """Issue #53: client_auth=none is the site's choice; audio follows it and takes no token."""
+    monkeypatch.delenv("TSUMGI_AUDIO_CLIENT_TOKEN")
+    monkeypatch.delenv("TSUMGI_CLIENT_TOKEN")
+    app = env.build(control_auth="none")
+    paths = app.openapi()["paths"]
+    assert {"/v1/audio/speech", "/v1/audio/transcriptions", "/v1/audio/voices"} <= set(paths)
+    from fastapi.testclient import TestClient
+    with TestClient(app) as client:
+        voices = client.get("/v1/audio/voices", params={"model": "synthetic-voicevox"})
+        assert voices.status_code == 200, voices.text  # no Authorization header at all
+        # An anonymous request is parsed (and refused for its content), not refused for credentials.
+        assert client.post("/v1/audio/speech", json={}).status_code not in (401, 403)
+
+
+def test_a_leftover_audio_token_is_refused_under_none_instead_of_implying_protection(env):
+    with pytest.raises(RuntimeError):
+        env.build(control_auth="none")  # TSUMGI_AUDIO_CLIENT_TOKEN is still set by the fixture
     _no_spools(env)
-    # The existing non-audio anonymous mode remains available while audio is disabled.
+
+
+def test_bearer_still_requires_its_own_distinct_audio_token(env, monkeypatch):
+    monkeypatch.setenv("TSUMGI_AUDIO_CLIENT_TOKEN", "control-test-token")
+    with pytest.raises(RuntimeError):
+        env.build(control_auth="bearer")
+    _no_spools(env)
+    # With audio disabled the anonymous mode is unchanged.
     disabled = env.build(None, control_auth="none")
     assert "/v1/audio/speech" not in disabled.openapi()["paths"]
 

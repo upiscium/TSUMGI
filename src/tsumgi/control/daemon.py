@@ -47,7 +47,6 @@ def build_app(config_path: str):
         config = _load_toml(config_path)
     except (OSError, ValueError):
         raise RuntimeError("Control configuration is invalid") from None
-    audio_config = load_audio_gateway_config(config.get("audio_gateway", {}))
     section = dict(config.get("control") or {})
     chat_section = dict(config.get("chat_gateway") or {})
     embedding_section = dict(config.get("embedding_gateway") or {})
@@ -65,6 +64,10 @@ def build_app(config_path: str):
             "control.client_auth must be bearer or none"
         ) from exc
 
+    audio_config = load_audio_gateway_config(
+        config.get("audio_gateway", {}), client_auth=client_auth,
+    )
+
     if not database_url:
         raise RuntimeError("TSUMGI_DATABASE_URL is required")
     if (
@@ -75,11 +78,10 @@ def build_app(config_path: str):
             "TSUMGI_CLIENT_TOKEN is required when "
             "control.client_auth=bearer"
         )
-    if audio_config is not None and client_auth is not ClientAuthMode.BEARER:
-        # create_app protects all audio artifact routes using Control bearer auth.
-        # Reject an unsafe mixed mode until per-job audio auth is designed.
-        raise RuntimeError("audio_gateway requires control.client_auth=bearer")
-    if audio_config is not None and client_token == worker_token:
+    # Under control.client_auth=none the audio gateway is open like the other gateways (issue #53):
+    # access control is the network boundary. Under bearer it needs its own distinct token.
+    if (audio_config is not None and client_auth is ClientAuthMode.BEARER
+            and client_token == worker_token):
         raise RuntimeError("audio_gateway requires distinct client and worker tokens")
     fence_section = config.get("audio_epoch_fencing", {})
     if (not isinstance(fence_section, dict) or set(fence_section) - {"enabled"}
@@ -90,7 +92,8 @@ def build_app(config_path: str):
         epoch_operator_token = os.environ.get("TSUMGI_AUDIO_EPOCH_OPERATOR_TOKEN", "")
         if (client_auth is not ClientAuthMode.BEARER or not epoch_operator_token
                 or epoch_operator_token in (client_token, worker_token)
-                or (audio_config is not None and epoch_operator_token == audio_config.token)):
+                or (audio_config is not None and audio_config.token is not None
+                    and epoch_operator_token == audio_config.token)):
             raise RuntimeError("audio epoch fencing requires a distinct operator bearer token")
     prep_section = config.get("audio_epoch_preparation", {})
     if (not isinstance(prep_section, dict) or set(prep_section) - {"enabled", "ttl_seconds"}

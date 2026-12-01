@@ -46,6 +46,26 @@ def _require_voice_client(request: Request, token: str) -> None:
         ) from None
 
 
+def audio_client_gate(client_auth, client_token, what: str):
+    """The client check of an audio router, selected once at construction.
+
+    bearer: a valid token is required and every request must present it.
+    none: like the other gateways under control.client_auth=none; there is no token and the
+    network boundary is the access control (issue #53). Anything else fails closed.
+    """
+    try:
+        mode = ClientAuthMode(client_auth)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} requires a client authentication mode") from None
+    if mode is ClientAuthMode.BEARER:
+        if type(client_token) is not str or _TOKEN.fullmatch(client_token) is None:
+            raise ValueError(f"{what} requires bearer authentication")
+        return lambda request: _require_voice_client(request, client_token)
+    if client_token is not None:
+        raise ValueError(f"{what} takes no token without bearer authentication")
+    return lambda request: None
+
+
 def _model_query(request: Request) -> str:
     # Do not use a scalar FastAPI query argument: it silently selects one of
     # duplicate values. Bound and strictly decode the original ASGI query bytes.
@@ -109,14 +129,7 @@ def create_audio_voice_router(
     This factory intentionally cannot inherit permissive non-audio auth. It
     neither loads a manifest nor mounts itself in Control or any daemon.
     """
-    try:
-        mode = ClientAuthMode(client_auth)
-    except (TypeError, ValueError):
-        raise ValueError("audio voice catalog requires bearer authentication") from None
-    if mode is not ClientAuthMode.BEARER:
-        raise ValueError("audio voice catalog requires bearer authentication")
-    if type(client_token) is not str or _TOKEN.fullmatch(client_token) is None:
-        raise ValueError("audio voice catalog requires a valid bearer token")
+    gate = audio_client_gate(client_auth, client_token, "audio voice catalog")
     if type(catalog) is not AudioProfileCatalog:
         raise AudioGatewayError(
             "invalid_audio_configuration", "catalog", status_code=500,
@@ -132,7 +145,7 @@ def create_audio_voice_router(
         try:
             # Authenticate before query validation/model lookup; anonymous
             # callers cannot use errors to enumerate configured profiles.
-            _require_voice_client(request, client_token)
+            gate(request)
             model = _model_query(request)
             profile = reviewed.get(model, operation_schema=SPEECH_OPERATION_SCHEMA)
             return JSONResponse(content=_voices_response(profile), headers=headers)

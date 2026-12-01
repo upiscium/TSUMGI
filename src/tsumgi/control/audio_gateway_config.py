@@ -214,7 +214,8 @@ class AudioGatewaySetup:
 @dataclass(frozen=True)
 class AudioGatewayConfig:
     catalog: AudioProfileCatalog
-    token: str = field(repr=False)
+    # None under control.client_auth=none: the audio routes then take no token (issue #53).
+    token: str | None = field(repr=False)
     ingress: AudioIngressLimits
     speech: AudioSpeechLimits
     transcriptions: AudioTranscriptionsLimits
@@ -248,7 +249,8 @@ class AudioGatewayConfig:
                 disk_floor=self.output_spool.floor(self.speech.output_bytes),
                 read_grace_seconds=self.output_spool.read_grace_seconds or None,
             )
-            auth = {"client_auth": ClientAuthMode.BEARER, "client_token": self.token}
+            auth = ({"client_auth": ClientAuthMode.NONE, "client_token": None} if self.token is None
+                    else {"client_auth": ClientAuthMode.BEARER, "client_token": self.token})
             routers = (
                 create_audio_voice_router(self.catalog, **auth),
                 create_audio_speech_router(
@@ -266,7 +268,9 @@ class AudioGatewayConfig:
             raise RuntimeError(_INVALID) from None
 
 
-def load_audio_gateway_config(value: object) -> AudioGatewayConfig | None:
+def load_audio_gateway_config(
+    value: object, *, client_auth: ClientAuthMode | str = ClientAuthMode.BEARER,
+) -> AudioGatewayConfig | None:
     """Validate exact TOML keys and reviewed JSON; disabled performs no audio I/O."""
     try:
         if type(value) is not dict:
@@ -287,10 +291,17 @@ def load_audio_gateway_config(value: object) -> AudioGatewayConfig | None:
             return None
         _table(value, allowed, optional)
         token = os.environ.get("TSUMGI_AUDIO_CLIENT_TOKEN", "")
-        if (_TOKEN.fullmatch(token) is None or token.lower() == "anon"
-                or token in (os.environ.get("TSUMGI_CLIENT_TOKEN", ""),
-                             os.environ.get("TSUMGI_WORKER_TOKEN", ""))):
-            raise ValueError(_INVALID)
+        if ClientAuthMode(client_auth) is ClientAuthMode.BEARER:
+            if (_TOKEN.fullmatch(token) is None or token.lower() == "anon"
+                    or token in (os.environ.get("TSUMGI_CLIENT_TOKEN", ""),
+                                 os.environ.get("TSUMGI_WORKER_TOKEN", ""))):
+                raise ValueError(_INVALID)
+        else:
+            # Anonymous like the other gateways (issue #53). A token left in the environment would
+            # suggest protection that does not exist, so refuse it instead of ignoring it.
+            if token:
+                raise ValueError(_INVALID)
+            token = None
         ingress, speech, transcriptions, pcm = _validate_policy_shapes(value)
         catalog = _load_catalog(value["catalog"])
         schemas = {p.resolved.profile.operation_schema for p in catalog.profiles}
