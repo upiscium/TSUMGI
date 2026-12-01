@@ -4,7 +4,7 @@ let
   pythonEnv = python312.withPackages (_: [ tsumgi ]);
 in
 buildEnv {
-  name = "tsumgi-worker-support-0.5.0";
+  name = "tsumgi-worker-support-0.5.1pre1";
   paths = [
     pythonEnv
     integration
