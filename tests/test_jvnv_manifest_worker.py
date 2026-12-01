@@ -184,7 +184,7 @@ def _setup(tmp_path: Path, monkeypatch, *, hold=False, fault="none"):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(daemon, "discover_runtime_host_facts",
-                        lambda: RuntimeHostFacts(cpu_count=4, host_ram_mb=8192, architecture="x86_64"))
+                        lambda: RuntimeHostFacts(cpu_count=4, host_ram_mb=32768, architecture="x86_64"))
     monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "synthetic-token")
     # Keep the lease shorter than the request deadline: otherwise the
     # repository correctly caps both the initial expiry and its renewal.
@@ -424,3 +424,23 @@ async def test_ready_header_alone_cannot_register(tmp_path, monkeypatch):
     finally:
         await _cancel(task)
     assert len(h.children) == 1 and h.children[0].returncode is not None
+
+
+@pytest.mark.asyncio
+async def test_restart_with_state_left_in_the_private_home_still_registers(tmp_path, monkeypatch):
+    """#310 / D4: the engine leaves state in its HOME; the next start must clear it, not refuse."""
+    h = _setup(tmp_path, monkeypatch)
+    home = tmp_path / "private"
+    (home / ".cache").mkdir()
+    (home / ".cache" / "state").write_text("left by the previous child")
+    (home / ".ses").write_text("x")
+    task = asyncio.create_task(daemon.run_worker(str(h.config)))
+    try:
+        async with asyncio.timeout(4):
+            while not h.statuses:
+                if task.done():
+                    await task
+                await asyncio.sleep(.005)
+        assert h.statuses == [201]
+    finally:
+        await _cancel(task)

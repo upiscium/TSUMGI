@@ -100,6 +100,12 @@ while True:
 """
 
 
+async def settle(runtime):
+    task = runtime._startup
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+
 def make_spec(tmp_path: Path, *, fault="none", gpu=False):
     model_dir = tmp_path / "synthetic-model"
     model_dir.mkdir()
@@ -292,8 +298,10 @@ async def test_worker_heartbeat_remains_responsive_while_fake_sync_infer_blocks_
     await asyncio.gather(beat, return_exceptions=True)
     assert beat_count >= 8
     assert not media.calls
-    assert (await runtime.health()).state is RuntimeHealthState.FAILED
-    assert runtime._proc is None
+    await settle(runtime)
+    assert (await runtime.health()).state is RuntimeHealthState.READY  # only the child was replaced
+    assert runtime._proc is not None and runtime._recovery_failures == 1
+    await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -311,11 +319,14 @@ async def test_cancelled_inference_terminates_real_child_before_result_or_restag
     await runtime.executor().cancel(request.job_id)
     with pytest.raises(asyncio.CancelledError):
         await task
-    assert child.returncode is not None and runtime._proc is None
-    assert (await runtime.health()).state is RuntimeHealthState.FAILED
+    assert child.returncode is not None
+    await settle(runtime)
+    assert (await runtime.health()).state is RuntimeHealthState.READY
+    assert runtime._proc is not None and runtime._proc is not child
     assert not media.calls
     with pytest.raises(StyleBertRuntimeFailure):
         await runtime.start()
+    await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -331,8 +342,10 @@ async def test_inference_ipc_fault_fails_closed_and_reaps_without_staging(
     media = FakeMedia()
     with pytest.raises(JobExecutionError):
         await runtime.executor().execute_audio(job(), media)
-    assert not media.calls and runtime._proc is None
-    assert (await runtime.health()).state is RuntimeHealthState.FAILED
+    assert not media.calls
+    await settle(runtime)
+    assert (await runtime.health()).state is RuntimeHealthState.READY
+    await runtime.stop()
 
 
 @pytest.mark.asyncio
@@ -512,3 +525,82 @@ async def test_late_stage_receipt_after_cancel_cannot_publish_success(tmp_path):
     assert error.value.code == "audio_stage_failed"
     assert len(media.calls) == 1
     assert not (await runtime.health()).ready
+
+
+@pytest.mark.asyncio
+async def test_recovery_closes_admission_then_replaces_only_the_child(tmp_path):
+    """#310 S5: a failed job no longer takes the profile offline until a Worker restart."""
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, fault="infer_exit"))
+    await runtime.start()
+    first = runtime._proc
+    assert runtime.recovery_window_seconds > runtime._config.boot_timeout_seconds
+    with pytest.raises(JobExecutionError):
+        await runtime.executor().execute_audio(job(), FakeMedia())
+    health = await runtime.health()
+    assert health.state is RuntimeHealthState.STARTING and health.metadata["recovering"] is True
+    with pytest.raises(StyleBertRuntimeFailure):
+        runtime.executor()  # no admission while the child is replaced
+    await settle(runtime)
+    assert (await runtime.health()).state is RuntimeHealthState.READY
+    assert runtime._proc is not None and runtime._proc is not first
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_repeated_failures_without_a_success_latch_failed(tmp_path):
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, fault="infer_exit"))
+    await runtime.start()
+    for _ in range(3):
+        with pytest.raises(JobExecutionError):
+            await runtime.executor().execute_audio(job(), FakeMedia())
+        await settle(runtime)
+        assert (await runtime.health()).state is RuntimeHealthState.READY
+    with pytest.raises(JobExecutionError):
+        await runtime.executor().execute_audio(job(), FakeMedia())
+    health = await runtime.health()
+    assert health.state is RuntimeHealthState.FAILED and health.detail == "stylebert_recovery_exhausted"
+    assert runtime._proc is None
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_a_successful_job_resets_the_failure_count(tmp_path):
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path))
+    await runtime.start()
+    runtime._recovery_failures = 2
+    await runtime.executor().execute_audio(job(), FakeMedia())
+    assert runtime._recovery_failures == 0
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_recovery_leaves_no_child(tmp_path):
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, fault="infer_exit"))
+    await runtime.start()
+    with pytest.raises(JobExecutionError):
+        await runtime.executor().execute_audio(job(), FakeMedia())
+    await runtime.stop()
+    assert runtime._proc is None and runtime._startup is None
+    assert (await runtime.health()).state is not RuntimeHealthState.READY
+
+
+def test_clear_private_home_empties_contents_without_following_links(tmp_path):
+    from types import SimpleNamespace
+    from tsumgi.runtime.providers.style_bert_vits2_managed import _clear_private_home
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "keep").write_text("x")
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    (home / ".local" / "share").mkdir(parents=True)
+    (home / ".local" / "share" / "state").write_text("y")
+    (home / ".local" / "share").chmod(0o500)
+    (home / "link").symlink_to(outside)
+    (home / "file").write_text("z")
+    spec = SimpleNamespace(jvnv_inputs=SimpleNamespace(private_home=str(home)))
+    _clear_private_home(spec)
+    assert list(home.iterdir()) == [] and (outside / "keep").read_text() == "x"
+    home.chmod(0o755)
+    with pytest.raises(StyleBertRuntimeFailure):
+        _clear_private_home(spec)
+    _clear_private_home(SimpleNamespace(jvnv_inputs=None))

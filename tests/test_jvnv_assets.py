@@ -133,3 +133,25 @@ def test_no_missing_or_unreviewed_dictionary(tmp_path, monkeypatch, mutation):
         (lex / "sys.dic").chmod(0o666)
     with pytest.raises(ValueError, match="^JVNV staged assets are invalid$"):
         inputs.preflight(str(model), str(exe))
+
+
+def test_shipped_lock_matches_the_reviewed_pin_and_python_is_pinned() -> None:
+    from pathlib import Path
+    lock = Path(assets.__file__).with_name("jvnv_requirements.lock").read_bytes()
+    assert "sha256:" + hashlib.sha256(lock).hexdigest() == assets.LOCK_SHA256
+    text = lock.decode()
+    for pin in ("torch==2.3.1+cpu", "transformers==4.44.2", "accelerate==0.34.2",
+                "setuptools==75.8.0", "pyopenjtalk-dict==0.3.4.dev2", "numpy==1.26.4"):
+        assert pin in text.splitlines(), pin
+    assert "d8148f3090ee5038ca7b4e4b327116c64467f952" in text  # the Style-Bert-VITS2 source commit
+
+
+def test_serving_limits_bound_cost_and_host_ram_covers_the_measured_peak() -> None:
+    # #310 S2/S4: 96 bytes keep the worst CPU request (ASCII) at 68 s of the 90 s timeout on the 1080 Ti host (128 bytes took 87 s), and
+    # a child grew to about 11 GiB over 60 requests, so the host gate is 16 GiB.
+    from tsumgi.runtime.providers import jvnv_child, style_bert_vits2_manifest as m
+    assert jvnv_child.TEXT_LIMIT == 96
+    import inspect
+    src = inspect.getsource(m)
+    assert '"input_bytes": 96' in src and "max_text_bytes=96" in src
+    assert "required_host_ram_mb=16384" in src and "host_ram_mb >= 16384" in src

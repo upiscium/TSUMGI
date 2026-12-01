@@ -38,9 +38,9 @@ class RunnerTests(unittest.TestCase):
                 child.read_frame(io.BytesIO(wire))
 
     def test_text_is_bounded_utf8(self):
-        child._text("あ" * 85)
+        child._text("あ" * 32)
         child._text("valid whitespace inside")
-        for text in ("あ" * 86, "", " \t ", "　", "\ud800"):
+        for text in ("あ" * 33, "", " \t ", "　", "\ud800"):
             with self.subTest(text=repr(text)), self.assertRaises(ValueError):
                 child._text(text)
 
@@ -113,6 +113,17 @@ class RunnerTests(unittest.TestCase):
         for event in ("urllib.Request", "socket.connect", "socket.getaddrinfo", "socket.sendto"):
             with self.assertRaises(RuntimeError):
                 child._offline_io(event, ())
+
+
+
+class LibraryLoggingTests(unittest.TestCase):
+    def test_native_loader_removes_every_library_log_handler(self):
+        # #310 S8: the Style-Bert library logs the request text at INFO; the native loader must
+        # drop its handlers (checked on the real engine; the source is pinned here).
+        import inspect
+        source = inspect.getsource(child._native_loader)
+        self.assertIn("logger.remove()", source)
+        self.assertLess(source.index("TTSModel"), source.index("logger.remove()"))
 
 
 if __name__ == "__main__":

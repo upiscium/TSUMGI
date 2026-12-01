@@ -113,7 +113,7 @@ class StyleBertManifestConfig:
         return ServingDeploymentDeclaration(dep, (ServingContract(
             deployment_revision=dep.revision, capability="audio.synthesize", operation_schema=SPEECH_OPERATION_SCHEMA,
             validation_evidence_sha256=self.validation_evidence_sha256, semantic_revision=_SEMANTIC,
-            features={"ja", "wav"}, limits={"request_bytes": 4096, "input_bytes": 256},
+            features={"ja", "wav"}, limits={"request_bytes": 4096, "input_bytes": 96},
         ),))
 
 
@@ -125,7 +125,7 @@ class StyleBertManifestProvider:
     def compatibility(self, context: RuntimeCompatibilityContext) -> RuntimeCompatibility:
         w = context.worker
         ok = (self.config.enabled is True and sys.platform == "linux" and os.geteuid() != 0
-              and context.host.architecture == "x86_64" and context.host.host_ram_mb >= 4096
+              and context.host.architecture == "x86_64" and context.host.host_ram_mb >= 16384
               and w.capabilities == {"audio.synthesize"} and w.resources == ResourceShape()
               and not w.gpu_uuids and not w.accelerators and context.demand == _DEMAND)
         return RuntimeCompatibility(_ID, () if ok else (CompatibilityReason(
@@ -153,14 +153,14 @@ class StyleBertManifestProvider:
         )
         adapter = StyleBertVits2ProviderConfig(
             model, (StyleBertVits2Voice(_VOICE.alias, 0, "0", "Neutral"),), _SEMANTIC,
-            max_text_bytes=256, max_output_bytes=4 * 1024**2, max_duration_seconds=30,
+            max_text_bytes=96, max_output_bytes=4 * 1024**2, max_duration_seconds=30,
             synthesis_timeout_seconds=90,
         )
         return StyleBertOwnedManagedRuntime(config=StyleBertOwnedRuntimeSpec(
             adapter=adapter, serving=serving, worker=context.worker, host=context.host,
             model_directory=cfg.model_directory, interpreter_path=cfg.interpreter_path,
             runner_path=str(_RUNNER), runner_sha256=runner_sha, interpreter_sha256=assets.INTERPRETER_SHA256,
-            rights_review_sha256=cfg.rights_review_sha256, voice_rights_qualified=True, required_host_ram_mb=4096,
+            rights_review_sha256=cfg.rights_review_sha256, voice_rights_qualified=True, required_host_ram_mb=16384,
             jvnv_inputs=assets.JvnvInputs(private_home=cfg.private_home, dependency_lock_path=cfg.dependency_lock_path,
                                          dictionary_directory=cfg.dictionary_directory,
                                          dictionary_sha256=cfg.dictionary_sha256),

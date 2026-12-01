@@ -31,10 +31,11 @@ from tsumgi.gateway.audio_transcriptions_api import (
 from tsumgi.runtime.deployment import RuntimeDeploymentSpec
 from tsumgi.runtime.providers import faster_whisper_manifest as fwm
 from tsumgi.runtime.providers import voicevox_manifest as vvm
+from tsumgi.runtime.providers import style_bert_vits2_manifest as sbm, jvnv_assets
 from tsumgi.worker import daemon
 from tsumgi.worker.client import ControlClient
 
-R = Path("/var/lib/tsumgi-audio-verify")
+R = Path(os.environ.get("VERIFY_ROOT", "/var/lib/tsumgi-audio-verify"))
 RUN = R / "run"
 RIGHTS = "sha256:070e1a11839b8cfb5570c2b7118e548547e3dd0b6e52d64ae69e656266e85e9f"
 EVIDENCE = "sha256:4c9f0db3659e271ba3ed5cee984d4550d29341156777d7561f082aeaa0f91938"
@@ -44,6 +45,8 @@ SENTENCES = [
     "彼女は毎朝コーヒーを飲みます。", "来週の金曜日に旅行へ行く予定です。",
     "猫が窓の外を静かに見ています。", "夕食にはカレーライスを作りました。",
 ]
+MODEL_ID = {"tts": "voicevox-zundamon", "jvnv": "jvnv-f1"}
+VOICE_ID = {"tts": "zundamon-normal", "jvnv": "jvnv-f1-neutral"}
 OUT = {"phase": None, "events": []}
 
 
@@ -153,6 +156,29 @@ async def stack(kind):
             ingress_limits=ingress, limits=AudioSpeechLimits(output_bytes=4 << 20, request_timeout_seconds=60,
                                                             max_pending_admissions=1, poll_interval_seconds=0.05)))
         toml_path = toml
+    elif kind == "jvnv":
+        home = RUN / "home-jvnv"
+        cfg = sbm.StyleBertManifestConfig(
+            enabled=True, model_directory=str(R / "assets/jvnv-F1-jp"), interpreter_path=str(R / "venv/bin/python"),
+            dependency_lock_path=str(R / "lock.txt"), dictionary_directory=str(R / "assets/dictionary"),
+            dictionary_sha256=jvnv_assets.dictionary_inventory_sha256(str(R / "assets/dictionary")),
+            private_home=str(home), rights_review_sha256=RIGHTS, validation_evidence_sha256=EVIDENCE)
+        decl = cfg.serving_declaration()
+        dep = RuntimeDeploymentSpec(provider_id=sbm._ID, provider_config=asdict(cfg), demand=sbm._DEMAND)
+        rp, sp = wjson(RUN / "jv-runtime.json", dep.to_dict()), wjson(RUN / "jv-serving.json", decl.to_dict())
+        toml = RUN / "jv.toml"
+        toml.write_text('[worker]\nid = "verify-jv"\nclass = "cpu"\ncontrol_url = "http://127.0.0.1:18080"\n'
+                        'capabilities = ["audio.synthesize"]\ngpu_count = 0\ngpu_uuids = []\nmax_concurrency = 1\n'
+                        'telemetry_interval_seconds = 0\npoll_interval_seconds = 0.2\nheartbeat_interval_seconds = 5\n'
+                        f'[runtime]\nmanifest = "{rp}"\nstartup_timeout_seconds = 180\n[serving]\nmanifest = "{sp}"\n')
+        c = decl.contracts[0]
+        logical = LogicalServingProfile("jvnv-f1", decl.deployment.revision, c.revision, c.capability, c.operation_schema)
+        profiles["tts"] = AudioGatewayProfile(resolve_profile(logical, c, decl.deployment), "model-tts", (sbm._VOICE,))
+        app.include_router(create_audio_speech_router(
+            AudioProfileCatalog((profiles["tts"],)), repo, out, client_auth="bearer", client_token="audio-token-xxxx",
+            ingress_limits=ingress, limits=AudioSpeechLimits(output_bytes=4 << 20, request_timeout_seconds=150,
+                                                            max_pending_admissions=1, poll_interval_seconds=0.05)))
+        toml_path = toml
     else:
         home = RUN / "home-stt"
         uuid = gpu_uuid()
@@ -220,15 +246,15 @@ async def main(kind):
         clips = RUN / "clips"
         clips.mkdir(exist_ok=True)
         lat = []
-        if kind == "tts":
+        if kind in ("tts", "jvnv"):
             for i, text in enumerate(SENTENCES * int(os.environ.get("REPEAT", "1"))):
                 t = time.time()
                 r = await cl.post("/v1/audio/speech", headers=hdr, json={
-                    "model": "voicevox-zundamon", "voice": "zundamon-normal", "input": text, "response_format": "wav"})
+                    "model": MODEL_ID[kind], "voice": VOICE_ID[kind], "input": text, "response_format": "wav"})
                 dt = time.time() - t
                 ok = r.status_code == 200
                 if ok and i < len(SENTENCES):
-                    (clips / f"s{i}.wav").write_bytes(r.content)
+                    (clips / f"{kind}-s{i}.wav").write_bytes(r.content)
                 lat.append(dt)
                 log("tts", i=i, status=r.status_code, bytes=len(r.content), seconds=round(dt, 3),
                     credit=bool(r.headers.get("x-tsumgi-credit")))
@@ -236,7 +262,7 @@ async def main(kind):
             cers, rtf_n, rtf_d = [], 0.0, 0.0
             for rep in range(int(os.environ.get("REPEAT", "1"))):
                 for i, text in enumerate(SENTENCES):
-                    p = clips / f"s{i}.wav"
+                    p = clips / f"{os.environ.get('CLIP_KIND', 'tts')}-s{i}.wav"
                     if not p.exists():
                         continue
                     data = resample16(p.read_bytes())
@@ -255,6 +281,39 @@ async def main(kind):
                         cer=None if c is None else round(c, 3), exact=(c == 0.0), gpu_peak_mib=sampler.peak)
             OUT["cer_mean"] = round(sum(cers) / max(1, len(cers)), 4)
             OUT["rtf"] = round(rtf_n / max(1e-9, rtf_d), 4)
+        if os.environ.get("WORST_CASE") and kind in ("tts", "jvnv"):
+            n = int(os.environ.get("WORST_ASCII", "128"))
+            cases = ((f"ascii{n}", ("hello world " * 12)[:n]), ("jp42", ("今日はいい天気ですね。明日の朝、公園を散歩します。" * 3)[:42]))
+            for label, text in cases:
+                t = time.time()
+                r = await cl.post("/v1/audio/speech", headers=hdr, json={
+                    "model": MODEL_ID[kind], "voice": VOICE_ID[kind], "input": text, "response_format": "wav"})
+                log("worst_case", label=label, bytes=len(text.encode()), status=r.status_code,
+                    seconds=round(time.time() - t, 2), audio_bytes=len(r.content))
+                for _ in range(120):  # allow a recovery between cases
+                    probe = await cl.post("/v1/audio/speech", headers=hdr, json={
+                        "model": MODEL_ID[kind], "voice": VOICE_ID[kind], "input": SENTENCES[0], "response_format": "wav"})
+                    if probe.status_code == 200:
+                        break
+                    await asyncio.sleep(1)
+        if os.environ.get("PROBE_CANCEL") and kind in ("tts", "jvnv"):
+            body = {"model": MODEL_ID[kind], "voice": VOICE_ID[kind], "response_format": "wav"}
+            for rnd in range(int(os.environ["PROBE_CANCEL"])):
+                t0 = time.time()
+                task2 = asyncio.create_task(cl.post("/v1/audio/speech", headers=hdr, json={**body, "input": SENTENCES[7]}))
+                await asyncio.sleep(1.5)
+                task2.cancel()  # a client that gives up mid-inference
+                await asyncio.gather(task2, return_exceptions=True)
+                log("cancel_sent", round=rnd)
+                recovered = None
+                for attempt in range(120):
+                    r = await cl.post("/v1/audio/speech", headers=hdr, json={**body, "input": SENTENCES[0]})
+                    if r.status_code == 200:
+                        recovered = round(time.time() - t0, 2)
+                        break
+                    await asyncio.sleep(1)
+                log("after_cancel", round=rnd, recovered_seconds=recovered, attempts=attempt + 1,
+                    last_status=r.status_code)
         lat.sort()
         if lat:
             OUT["latency_p50"] = round(lat[len(lat) // 2], 3)

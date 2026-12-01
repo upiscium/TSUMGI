@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 LIMIT = 32 * 1024
-TEXT_LIMIT = 256
+TEXT_LIMIT = 96
 VOICE = "jvnv-F1-jp"
 STYLE = "Neutral"
 RATE = 44100
@@ -173,6 +173,10 @@ def _native_loader(req, model):
     from style_bert_vits2.constants import Languages, VERSION
     from style_bert_vits2.nlp import bert_models
     from style_bert_vits2.tts_model import TTSModel
+    from loguru import logger
+    # The library logs the raw request text at INFO (and `diagnose=True` can log values): no handler
+    # may remain, even if a descriptor were ever not redirected (#310 S8).
+    logger.remove()
     if VERSION != "2.7.0":
         raise ValueError
     bert_models.load_tokenizer(Languages.JP, str(bert))

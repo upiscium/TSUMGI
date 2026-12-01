@@ -642,3 +642,65 @@ async def test_only_a_providers_own_fixed_failure_code_is_logged(detail, logged,
     else:
         assert "provider reported" not in caplog.text
     assert "private-sentinel" not in caplog.text
+
+
+RECOVERING = RuntimeHealth(state=RuntimeHealthState.STARTING, ready=False, metadata={"recovering": True})
+
+
+async def _until(predicate, seconds=2.0):
+    deadline = time.monotonic() + seconds
+    while not predicate():
+        assert time.monotonic() < deadline
+        await asyncio.sleep(0.005)
+
+
+@pytest.mark.asyncio
+async def test_opt_in_recovery_pauses_claims_without_latching_then_resumes():
+    runtime = Managed()
+    runtime.recovery_window_seconds = 5
+    supervisor = RuntimeHealthSupervisor(runtime, interval_seconds=0.01, timeout_seconds=0.5)
+    await supervisor.start()
+    assert supervisor.available
+    runtime.value = RECOVERING
+    await _until(lambda: not supervisor.available)
+    await asyncio.sleep(0.05)
+    assert not supervisor.failed.is_set() and supervisor.state == "starting"
+    runtime.value = READY
+    await _until(lambda: supervisor.available)
+    assert not supervisor.failed.is_set()
+    await supervisor.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_without_opt_in_still_latches():
+    runtime = Managed()
+    supervisor = RuntimeHealthSupervisor(runtime, interval_seconds=0.01, timeout_seconds=0.5)
+    await supervisor.start()
+    runtime.value = RECOVERING
+    await _until(supervisor.failed.is_set)
+    assert supervisor.failure_reason == "health_not_ready"
+    await supervisor.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_longer_than_its_window_latches():
+    runtime = Managed()
+    runtime.recovery_window_seconds = 0.05
+    supervisor = RuntimeHealthSupervisor(runtime, interval_seconds=0.01, timeout_seconds=0.5)
+    await supervisor.start()
+    runtime.value = RECOVERING
+    await _until(supervisor.failed.is_set)
+    assert supervisor.failure_reason == "health_recovery_timeout"
+    await supervisor.close()
+
+
+@pytest.mark.asyncio
+async def test_recovery_before_the_first_ready_probe_latches():
+    runtime = Managed()
+    runtime.recovery_window_seconds = 5
+    runtime.value = RECOVERING
+    supervisor = RuntimeHealthSupervisor(runtime, interval_seconds=0.01, timeout_seconds=0.5)
+    await supervisor.start()
+    await _until(supervisor.failed.is_set)
+    assert supervisor.failure_reason == "health_not_ready"
+    await supervisor.close()

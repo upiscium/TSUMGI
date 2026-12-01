@@ -13,6 +13,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import stat
 import struct
@@ -46,6 +47,35 @@ _SHA = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _FRAME_LIMIT = 32 * 1024
 _FILE_LIMIT = 16 * 1024 * 1024 * 1024
 _PROTOCOL_VERSION = 1
+_MAX_RECOVERIES = 3  # consecutive failed inferences without a successful job before FAILED latches
+
+
+def _clear_private_home(spec: "StyleBertOwnedRuntimeSpec") -> None:
+    """Empty the dedicated child HOME so the next child starts clean (the engine writes state there).
+
+    Only the contents are removed, never links followed; the directory itself must still be the
+    private 0700 directory of this user that preflight demanded.
+    """
+    inputs = spec.jvnv_inputs
+    if inputs is None:
+        return
+    home = Path(inputs.private_home)
+    info = home.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+            or info.st_uid != os.geteuid()):
+        raise StyleBertRuntimeFailure("stylebert_private_home_invalid")
+
+    def _fix(function, path, _exc):
+        os.chmod(os.path.dirname(path), 0o700)
+        function(path)
+
+    with os.scandir(home) as entries:
+        for entry in list(entries):
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, onexc=_fix)
+            else:
+                os.unlink(entry.path)
+
 
 
 class StyleBertRuntimeFailure(RuntimeError):
@@ -385,6 +415,11 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         self._startup: asyncio.Task | None = None
         self._pending_spawn_cleanup: asyncio.Task | None = None
         self._jvnv_consumed = False
+        # Bounded self-recovery (#310 S5): after a cancelled or failed inference only the child is
+        # replaced; the supervisor pauses claims for this window instead of latching.
+        self._recovering = False
+        self._recovery_failures = 0
+        self.recovery_window_seconds = config.boot_timeout_seconds + config.stop_timeout_seconds + 5
         self._executor = _QualifiedStyleBertExecutor(
             config=config.adapter,
             api=self,
@@ -394,13 +429,16 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         )
 
     def _health(
-        self, state: RuntimeHealthState, detail: str | None = None
+        self, state: RuntimeHealthState, detail: str | None = None, *, recovering: bool = False
     ) -> RuntimeHealth:
+        metadata = {"runtime_provider": STYLE_BERT_VITS2_PROVIDER_ID}
+        if recovering:
+            metadata["recovering"] = True
         return RuntimeHealth(
             state=state,
             ready=state is RuntimeHealthState.READY,
             detail=detail,
-            metadata={"runtime_provider": STYLE_BERT_VITS2_PROVIDER_ID},
+            metadata=metadata,
         )
 
     def _fail(self, code: str) -> None:
@@ -447,6 +485,9 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         cfg = self._config
         try:
             async with asyncio.timeout(cfg.boot_timeout_seconds):
+                # The engine writes state into its HOME on every start, and preflight demands an
+                # empty one: clear it first (also drops anything planted there) so a restart works.
+                await asyncio.to_thread(_clear_private_home, cfg)
                 before = await asyncio.to_thread(_file_identities, cfg)
                 await asyncio.to_thread(_verify_artifacts, cfg)
                 self._file_ids = before
@@ -618,18 +659,58 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
                         or self._state is not RuntimeHealthState.READY
                     ):
                         raise StyleBertRuntimeFailure("stylebert_process_lost")
+                    self._recovery_failures = 0
                     return (
                         wav  # Existing adapter validates canonical PCM16 before stage.
                     )
             except BaseException as error:
-                self._fail("stylebert_inference_failed")
-                try:
-                    await self._stop_owned()
-                except Exception:  # noqa: BLE001 - deny reuse even if reap fails
-                    self._failed_detail = "stylebert_cleanup_uncertain"
+                await self._recover_child()
                 if not isinstance(error, Exception):
                     raise
                 raise StyleBertRuntimeFailure("stylebert_inference_failed") from None
+
+    async def _latch_failed(self, code: str) -> None:
+        self._fail(code)
+        try:
+            await self._stop_owned()
+        except Exception:  # noqa: BLE001 - deny reuse even if reap fails
+            self._failed_detail = "stylebert_cleanup_uncertain"
+
+    async def _recover_child(self) -> None:
+        """After a failed, timed-out or cancelled inference replace only the child (#310 S5).
+
+        Admission is revoked first (STARTING with `recovering`); the supervisor pauses claims for
+        `recovery_window_seconds` instead of latching. Anything that cannot be done safely, a
+        shutdown in progress or `_MAX_RECOVERIES` failures in a row without a successful job,
+        latches FAILED as before.
+        """
+        self._recovery_failures += 1
+        if (self._released or self._state is not RuntimeHealthState.READY
+                or self._recovery_failures > _MAX_RECOVERIES):
+            await self._latch_failed(
+                "stylebert_recovery_exhausted"
+                if self._recovery_failures > _MAX_RECOVERIES else "stylebert_inference_failed"
+            )
+            return
+        self._state = RuntimeHealthState.STARTING
+        self._recovering = True
+        self._failed_detail = None
+        try:
+            await self._stop_owned()
+        except Exception:  # noqa: BLE001 - never respawn on an uncertain cleanup
+            self._recovering = False
+            self._fail("stylebert_cleanup_uncertain")
+            return
+        self._startup = asyncio.create_task(self._recovered_boot())
+
+    async def _recovered_boot(self) -> None:
+        try:
+            await self._bootstrap()  # latches FAILED itself when the new child is not READY
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            self._recovering = False
+            self._startup = None
 
     async def _stop_owned(self) -> None:
         async with self._owned_stop_lock:
@@ -684,7 +765,7 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         if self._state is RuntimeHealthState.STOPPED:
             return self._health(RuntimeHealthState.STOPPED)
         if self._state is RuntimeHealthState.STARTING:
-            return self._health(RuntimeHealthState.STARTING)
+            return self._health(RuntimeHealthState.STARTING, recovering=self._recovering)
         proc = self._proc
         if proc is None or proc.returncode is not None:
             self._fail("stylebert_process_lost")
