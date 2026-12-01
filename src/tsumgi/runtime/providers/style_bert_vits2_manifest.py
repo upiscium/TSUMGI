@@ -31,7 +31,9 @@ _DEMAND = ExecutionDemand(ModelDemand(_MODEL, "safetensors", ModelTopology.DENSE
 _VOICE = VoiceAlias("jvnv-f1-neutral", "0", "0", "ja", "CC-BY-SA-4.0",
                     "litagin / JVNV (CC BY-SA 4.0)")
 _SEMANTIC = audio_semantic_revision("model-tts", (_VOICE,))
-_RUNNER = Path(__file__).with_name("jvnv_child.py")
+# The real path: a Worker started from the Nix package imports this module through a symlink tree, and
+# the artifact checks refuse any symlink component (the runner is also executed by the child).
+_RUNNER = Path(__file__).resolve().with_name("jvnv_child.py")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _ENGINE = "d8148f3090ee5038ca7b4e4b327116c64467f952"
 _MODEL_REV = "205830ca1d49e666ddfbf2a755f0108e9cade4dd"

@@ -40,6 +40,9 @@ DEMAND = ExecutionDemand(
 )
 _SHA = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _GPU = re.compile(r"GPU-[A-Fa-f0-9]{8}(?:-[A-Fa-f0-9]{4}){3}-[A-Fa-f0-9]{12}\Z")
+# The real directory of these modules: a Worker started from the Nix package imports them through a symlink
+# tree, and the trust checks refuse any symlink component.
+_HERE = Path(__file__).resolve().parent
 _ERROR = "Faster-Whisper manifest configuration is invalid"
 _CODE = ("faster_whisper.py", "faster_whisper_native.py", "faster_whisper_child.py",
          "faster_whisper_process.py", "faster_whisper_manifest.py", "faster_whisper_managed.py",
@@ -165,7 +168,7 @@ class FasterWhisperManifestConfig:
 
     def serving_declaration(self) -> ServingDeploymentDeclaration:
         try:
-            code = {name: _file_digest(Path(__file__).with_name(name), 1024**2) for name in _CODE}
+            code = {name: _file_digest(_HERE / name, 1024**2) for name in _CODE}
         except (OSError, ValueError, RuntimeError):
             raise _invalid() from None
         dep = DeploymentIdentity(
@@ -199,7 +202,7 @@ class FasterWhisperManifestConfig:
                  self.interpreter_path, self.dependency_lock_path,
                  str(Path(self.interpreter_path).parent.parent / "pyvenv.cfg"),
                  str(Path(self.base_python_root) / "bin/python3.11"),
-                 *(str(Path(__file__).with_name(name)) for name in _CODE))
+                 *(str(_HERE / name) for name in _CODE))
         return tuple(_identity(_trusted(Path(p))) for p in paths)
 
     def preflight(self) -> None:
