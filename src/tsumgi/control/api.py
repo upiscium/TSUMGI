@@ -181,13 +181,10 @@ def create_app(
         if (not isinstance(audio_output_channel, AudioOutputChannel)
                 or audio_output_channel.repository is not repository):
             raise ValueError("audio channel must belong to this Control repository")
-        if mode is not ClientAuthMode.BEARER:
-            raise ValueError("audio output requires client bearer authentication")
     if audio_input_channel is not None:
         if (not isinstance(audio_input_channel, AudioInputChannel)
-                or audio_input_channel.repository is not repository
-                or mode is not ClientAuthMode.BEARER):
-            raise ValueError("input channel must use this repository and client bearer")
+                or audio_input_channel.repository is not repository):
+            raise ValueError("input channel must use this repository")
     if worker_credentials is not None:
         if not isinstance(worker_credentials, WorkerCredentials) or mode is not ClientAuthMode.BEARER:
             raise ValueError("per-worker authentication requires credentials and client bearer authentication")

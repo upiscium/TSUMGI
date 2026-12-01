@@ -1144,3 +1144,22 @@ async def test_a_queued_request_that_nobody_claims_ends_at_its_deadline_and_is_c
 def test_queue_depth_is_bounded(depth):
     with pytest.raises(ValueError):
         replace(LIMITS, queue_depth=depth)
+
+
+@pytest.mark.asyncio
+async def test_none_mode_speech_is_open_like_the_other_gateways(env):
+    """Issue #53: no Authorization header is needed; a token is refused at construction."""
+    env.repo.after_submit = lambda record: publish(env, record)
+    instance = app(env, client_auth="none", client_token=None)
+    response = await post(instance, headers={})
+    assert response.status_code == 200, response.text
+    assert response.content == WAV
+    with pytest.raises(ValueError, match="takes no token"):
+        router(env, client_auth="none", client_token=TOKEN)
+
+
+@pytest.mark.asyncio
+async def test_bearer_mode_speech_still_refuses_a_missing_or_wrong_token(env):
+    instance = app(env)
+    assert (await post(instance, headers={})).status_code == 401
+    assert (await post(instance, headers={"Authorization": "Bearer wrong-token-value"})).status_code == 401

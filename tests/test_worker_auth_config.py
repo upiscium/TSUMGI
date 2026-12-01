@@ -91,7 +91,7 @@ def test_daemon_rejects_worker_role_token_collisions(tmp_path, monkeypatch, coll
                        f"credentials_file = {json.dumps(str(credentials))}\n")
     if collision == "audio":
         # No spool must be initialized before the cross-role check.
-        monkeypatch.setattr(daemon, "load_audio_gateway_config", lambda _: SimpleNamespace(token=OWN))
+        monkeypatch.setattr(daemon, "load_audio_gateway_config", lambda *_a, **_k: SimpleNamespace(token=OWN))
     def unexpected(*args, **kwargs):
         raise AssertionError("collision must fail before repository construction")
     monkeypatch.setattr(daemon, "PostgresControlRepository", unexpected)

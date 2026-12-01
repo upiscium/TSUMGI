@@ -31,7 +31,7 @@ from .audio_ingress import (
     AudioIngressLimits, _caps, _MULTIPART_TYPE, _part_headers, _read_body,
     _request_headers, parse_transcription_ingress,
 )
-from .audio_voice_api import _TOKEN, _require_voice_client
+from .audio_voice_api import audio_client_gate
 
 
 CREDIT_HEADER = "x-tsumgi-credit"
@@ -448,9 +448,7 @@ def create_audio_transcriptions_router(
     ingress_limits: AudioIngressLimits, limits: AudioTranscriptionsLimits,
 ) -> APIRouter:
     """Explicit constructor only: no configuration discovery or daemon mount."""
-    if (ClientAuthMode(client_auth) is not ClientAuthMode.BEARER
-            or type(client_token) is not str or _TOKEN.fullmatch(client_token) is None):
-        raise ValueError("audio transcriptions requires bearer authentication")
+    gate = audio_client_gate(client_auth, client_token, "audio transcriptions")
     if type(catalog) is not AudioProfileCatalog:
         raise ValueError("audio transcriptions requires reviewed catalog")
     reviewed = AudioProfileCatalog.from_dict(catalog.to_dict())
@@ -474,7 +472,7 @@ def create_audio_transcriptions_router(
     async def transcriptions(request: Request) -> JSONResponse:
         headers = {"Cache-Control": "no-store"}
         try:
-            _require_voice_client(request, client_token)
+            gate(request)
             if request.scope.get("query_string", b""):
                 raise _error("unsupported_query")
             result = await service.complete(request, reviewed, ingress_limits)

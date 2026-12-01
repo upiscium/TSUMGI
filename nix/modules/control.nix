@@ -110,10 +110,6 @@ in
   config = lib.mkIf cfg.enable {
     assertions = lib.optionals audioEnabled [
       {
-        assertion = (effectiveSettings.control.client_auth or "bearer") == "bearer";
-        message = "Control audio requires effective control.client_auth=bearer (clientAuth overrides settings).";
-      }
-      {
         assertion = protectedEnvironmentPath
           && (service.EnvironmentFile or null) == cfg.environmentFile;
         message = "Control audio requires a protected environmentFile: a required canonical /etc or /run path outside the Nix store, with no string context or EnvironmentFile override. Provision its permissions out of band.";

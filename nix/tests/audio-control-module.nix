@@ -95,7 +95,6 @@ let
     (entry: !entry.assertion && lib.hasPrefix prefix entry.message)
     cfg.assertions;
   change = overrides: evaluate (lib.recursiveUpdate audioOptions overrides) { };
-  badAuth = change { clientAuth = "none"; settings.control.client_auth = "bearer"; };
   badRoots = [
     { input_spool.root = "/tmp/input"; }
     { input_spool.root = "relative/input"; }
@@ -123,6 +122,9 @@ assert accepts enabled;
 assert accepts baseline && accepts disabled && accepts retained;
 assert accepts (change { settings.control.client_auth = "bearer"; });
 assert accepts (change { clientAuth = "bearer"; settings.control.client_auth = "none"; });
+# Issue #53: audio follows the site's client_auth choice, so none is accepted too.
+assert accepts (change { clientAuth = "none"; });
+assert accepts (change { settings.control.client_auth = "none"; });
 assert unchanged disabled && unchanged retained;
 assert builtins.all (cfg: !(builtins.any
   (rule: lib.hasInfix "/var/lib/tsumgi/audio" rule)
@@ -133,9 +135,6 @@ assert (serviceOf enabled).serviceConfig.StateDirectory == "tsumgi";
 assert (serviceOf enabled).serviceConfig.StateDirectoryMode == "0750";
 assert builtins.all (rule: builtins.elem rule enabled.systemd.tmpfiles.rules) rules;
 assert builtins.attrNames enabled.systemd.services == builtins.attrNames baseline.systemd.services;
-assert rejects "Control audio requires effective" badAuth;
-assert rejects "Control audio requires effective" (change { settings.control.client_auth = "none"; });
-assert !(builtins.tryEval badAuth.system.build.toplevel.drvPath).success;
 assert builtins.all (path: rejects "Control audio requires a protected"
   (change { environmentFile = path; })) badEnvironmentPaths;
 assert rejects "Control audio requires a protected" (evaluate audioOptions {

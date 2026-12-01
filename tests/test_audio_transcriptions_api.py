@@ -959,3 +959,22 @@ def test_discard_unadmitted_refuses_an_input_bound_to_a_job(env):
     env.channel.discard_unadmitted(receipt["uri"])  # never submitted: removed
     assert env.spool._records == {}
     env.channel.discard_unadmitted(receipt["uri"])  # already gone: nothing to do
+
+
+@pytest.mark.asyncio
+async def test_none_mode_transcription_is_open_like_the_other_gateways(env):
+    """Issue #53: no Authorization header is needed; a token is refused at construction."""
+    env.repo.after_submit = lambda record: finish(env, record)
+    instance = FastAPI()
+    instance.include_router(router(env, client_auth="none", client_token=None))
+    response = await post(instance, headers={"Content-Type": "multipart/form-data; boundary=test"})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"text": " 日本語\n"}
+    with pytest.raises(ValueError, match="takes no token"):
+        router(env, client_auth="none", client_token=TOKEN)
+
+
+@pytest.mark.asyncio
+async def test_bearer_mode_transcription_still_refuses_a_missing_token(env):
+    response = await post(app(env), headers={"Content-Type": "multipart/form-data; boundary=test"})
+    assert response.status_code == 401
