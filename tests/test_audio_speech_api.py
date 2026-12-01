@@ -1113,3 +1113,34 @@ async def test_wait_never_outlives_the_request_deadline(env, monkeypatch):
 def test_admission_wait_limits_are_bounded(changes):
     with pytest.raises(ValueError):
         replace(LIMITS, **changes)
+
+
+@pytest.mark.asyncio
+async def test_queue_depth_is_passed_to_admission_only_when_set(env):
+    """#318 G4 option C: the depth reaches Control; the default sends nothing new."""
+    env.repo.after_submit = lambda record: publish(env, record)
+    assert (await post(app(env))).status_code == 200
+    assert "queue_depth" not in env.repo.submissions[-1][1]
+    limits = replace(LIMITS, queue_depth=3)
+    assert (await post(app(env, limits=limits))).status_code == 200
+    assert env.repo.submissions[-1][1]["queue_depth"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_queued_request_that_nobody_claims_ends_at_its_deadline_and_is_cancelled(env):
+    # The Worker never publishes: the Job stays QUEUED until the request deadline.
+    limits = replace(LIMITS, request_timeout_seconds=0.4, queue_depth=2)
+    response = await post(app(env, limits=limits))
+    assert_error(response, 504, "deadline_exceeded")
+    for _ in range(200):  # the detached operation cancels right after the response
+        if env.repo.cancellations:
+            break
+        await asyncio.sleep(0.01)
+    assert env.repo.cancellations
+    assert env.repo.list_jobs()[0].status is JobStatus.CANCELLED
+
+
+@pytest.mark.parametrize("depth", [-1, 1025, True, 1.5, "2", None])
+def test_queue_depth_is_bounded(depth):
+    with pytest.raises(ValueError):
+        replace(LIMITS, queue_depth=depth)

@@ -254,6 +254,34 @@ def test_speech_admission_wait_is_strict(env, key, value):
     _invalid(env)
 
 
-def test_transcriptions_do_not_accept_admission_wait_yet(env):
-    _set(env, "transcriptions.admission_wait_seconds", 5)
+@pytest.mark.parametrize("configured", [False, True])
+def test_queue_depth_and_stt_wait_default_off_and_are_configurable(env, monkeypatch, configured):
+    """#318 G4 option C and the STT admission wait: opt-in, default keeps the 429."""
+    if configured:
+        _set(env, "speech.queue_depth", 4)
+        _set(env, "transcriptions.queue_depth", 2)
+        _set(env, "transcriptions.admission_wait_seconds", 7)
+        _set(env, "transcriptions.max_admission_waiters", 3)
+    seen = _limits(env, monkeypatch)
+    speech, stt = seen["create_audio_speech_router"], seen["create_audio_transcriptions_router"]
+    assert speech.queue_depth == (4 if configured else 0)
+    assert stt.queue_depth == (2 if configured else 0)
+    assert stt.admission_wait_seconds == (7 if configured else 0)
+    assert stt.max_admission_waiters == (3 if configured else 16)
+
+
+@pytest.mark.parametrize("path", [
+    "speech.queue_depth", "transcriptions.queue_depth",
+    "transcriptions.admission_wait_seconds", "transcriptions.max_admission_waiters",
+])
+@pytest.mark.parametrize("value", [-1, 1025, True, "2"])
+def test_queue_and_wait_keys_are_strict(env, path, value):
+    _set(env, path, value)
+    _invalid(env)
+
+
+@pytest.mark.parametrize("path", ["speech.queue_depth", "transcriptions.queue_depth",
+                                  "transcriptions.max_admission_waiters"])
+def test_count_keys_reject_a_fraction(env, path):
+    _set(env, path, 1.5)
     _invalid(env)

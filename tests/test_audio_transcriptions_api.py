@@ -864,3 +864,98 @@ def test_lost_commit_ack_input_is_released_by_idempotency_lookup(env, monkeypatc
     assert env.channel.reap_terminal() == 0  # Job still queued
     env.repo.cancel_job(env.repo.list_jobs()[0].job_id)
     assert env.channel.reap_terminal() == 1 and not env.spool._records
+
+
+def _overload_first(env, monkeypatch, times):
+    original = type(env.repo).submit_job.__get__(env.repo)
+    calls = []
+
+    def submit(*args, **kwargs):
+        calls.append(kwargs)
+        if len(calls) <= times:
+            raise OverloadedError("private-repository-error")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.repo, "submit_job", submit)
+    return calls
+
+
+def _app_with(env, limits):
+    instance = FastAPI()
+    instance.include_router(router(env, limits=limits))
+    return instance
+
+
+@pytest.mark.asyncio
+async def test_stt_wait_holds_the_staged_input_until_a_slot_frees(env, monkeypatch):
+    """#318: a refused STT admission no longer deletes the input while it waits."""
+    calls = _overload_first(env, monkeypatch, 3)
+    env.repo.after_submit = lambda record: finish(env, record)
+    response = await post(_app_with(env, replace(LIMITS, admission_wait_seconds=1.5)))
+    assert response.status_code == 200, response.text
+    assert response.json() == {"text": " 日本語\n"}
+    assert len(calls) == 4
+    assert len({s.idempotency_key for s in env.repo.submissions}) == 1  # one Job, one staged input
+
+
+@pytest.mark.asyncio
+async def test_stt_default_keeps_load_shedding_and_deletes_the_input(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 99)
+    response = await post(app(env))
+    assert_error(response, 429, "overloaded")
+    assert len(calls) == 1 and env.spool._records == {}
+
+
+@pytest.mark.asyncio
+async def test_stt_wait_ends_with_429_and_removes_the_held_input(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 10**6)
+    started = asyncio.get_running_loop().time()
+    response = await post(_app_with(env, replace(LIMITS, admission_wait_seconds=0.4)))
+    elapsed = asyncio.get_running_loop().time() - started
+    assert_error(response, 429, "overloaded")
+    assert response.headers["retry-after"] == "2"
+    assert 0.35 <= elapsed < 1.5 and 2 <= len(calls) <= 8
+    assert env.spool._records == {} and env.channel._inputs == {}  # nothing left behind
+
+
+@pytest.mark.asyncio
+async def test_stt_without_a_waiter_slot_is_an_immediate_429_with_no_leftover(env, monkeypatch):
+    calls = _overload_first(env, monkeypatch, 99)
+    limits = replace(LIMITS, admission_wait_seconds=5, max_admission_waiters=0)
+    assert_error(await post(_app_with(env, limits)), 429, "overloaded")
+    assert len(calls) == 1 and env.spool._records == {}
+
+
+@pytest.mark.asyncio
+async def test_stt_queue_depth_is_passed_to_admission_only_when_set(env):
+    seen = []
+    original = env.repo.submit_job
+
+    def record_kwargs(submission, **kwargs):
+        seen.append(kwargs)
+        return original(submission, **kwargs)
+
+    env.repo.submit_job = record_kwargs
+    env.repo.after_submit = lambda record: finish(env, record)
+    assert (await post(app(env))).status_code == 200
+    assert "queue_depth" not in seen[-1]
+    assert (await post(_app_with(env, replace(LIMITS, queue_depth=2)))).status_code == 200
+    assert seen[-1]["queue_depth"] == 2
+
+
+@pytest.mark.parametrize("changes", [
+    {"queue_depth": -1}, {"queue_depth": 1025}, {"queue_depth": True}, {"queue_depth": 1.5},
+    {"admission_wait_seconds": -1}, {"admission_wait_seconds": 121},
+    {"admission_wait_seconds": float("nan")}, {"admission_wait_seconds": True},
+    {"max_admission_waiters": -1}, {"max_admission_waiters": 1025}, {"max_admission_waiters": 1.5},
+])
+def test_stt_queue_and_wait_limits_are_bounded(changes):
+    with pytest.raises(ValueError):
+        replace(LIMITS, **changes)
+
+
+def test_discard_unadmitted_refuses_an_input_bound_to_a_job(env):
+    receipt = env.channel.stage(WAV)
+    env.channel.discard_unadmitted(receipt["uri"])  # never submitted: removed
+    assert env.spool._records == {}
+    env.channel.discard_unadmitted(receipt["uri"])  # already gone: nothing to do

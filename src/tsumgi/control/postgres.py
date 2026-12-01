@@ -64,6 +64,7 @@ from .repository import (
     RECOVERABLE_OFFLINE_REASON,
     _assert_audio_artifact_attempt,
     _assert_worker_epoch,
+    _check_queue_depth,
     _aware,
     _event_size,
     _failure_payload,
@@ -1445,8 +1446,10 @@ class PostgresControlRepository:
     def submit_job(
         self, submission: JobSubmission, *, now: datetime | None = None,
         admission_deadline_at: datetime | None = None,
+        queue_depth: int = 0,
     ) -> JobRecord:
         deadline = _bounded_admission_deadline(admission_deadline_at)
+        _check_queue_depth(queue_depth)
         if (
             deadline is not None
             and submission.deadline_at is not None
@@ -1533,9 +1536,24 @@ class PostgresControlRepository:
                     worker.active_jobs >= worker.max_concurrency
                     for worker in compatible
                 ):
-                    raise OverloadedError(
-                        "all compatible serving deployments are at capacity"
+                    # Serialize admissions of one deployment so concurrent submissions cannot
+                    # overshoot the queue depth; queued Jobs are claimed in priority/sequence order.
+                    connection.execute(
+                        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+                        ("audio-queue:" + submission.capability + ":" + submission.serving.deployment_revision,),
                     )
+                    queued = connection.execute(
+                        """
+                        SELECT count(*) AS n FROM jobs
+                        WHERE status = 'queued' AND capability = %s
+                          AND serving ->> 'deployment_revision' = %s
+                        """,
+                        (submission.capability, submission.serving.deployment_revision),
+                    ).fetchone()
+                    if queued["n"] >= queue_depth:
+                        raise OverloadedError(
+                            "all compatible serving deployments are at capacity"
+                        )
 
             row = connection.execute(
                 """

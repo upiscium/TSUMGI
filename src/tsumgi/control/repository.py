@@ -80,6 +80,14 @@ class NoCompatibleDeployment(RepositoryError):
     """No live deployment satisfies the immutable serving binding."""
 
 
+MAX_QUEUE_DEPTH = 1024
+
+
+def _check_queue_depth(value: object) -> None:
+    if type(value) is not int or not 0 <= value <= MAX_QUEUE_DEPTH:
+        raise ValueError("queue depth must be an integer from 0 to 1024")
+
+
 class OverloadedError(RepositoryError):
     """All live compatible serving replicas are at capacity."""
 
@@ -148,6 +156,7 @@ class ControlRepository(Protocol):
     def submit_job(
         self, submission: JobSubmission, *, now: datetime | None = None,
         admission_deadline_at: datetime | None = None,
+        queue_depth: int = 0,
     ) -> JobRecord: ...
 
     def get_worker(self, worker_id: str) -> WorkerRecord: ...
@@ -942,8 +951,10 @@ class InMemoryControlRepository:
     def submit_job(
         self, submission: JobSubmission, *, now: datetime | None = None,
         admission_deadline_at: datetime | None = None,
+        queue_depth: int = 0,
     ) -> JobRecord:
         timestamp = _aware(now)
+        _check_queue_depth(queue_depth)
         if admission_deadline_at is not None and (
             not isinstance(admission_deadline_at, datetime)
             or admission_deadline_at.tzinfo is None
@@ -1007,9 +1018,16 @@ class InMemoryControlRepository:
                     worker.active_jobs >= worker.max_concurrency
                     for worker in compatible
                 ):
-                    raise OverloadedError(
-                        "all compatible serving deployments are at capacity"
+                    queued = sum(
+                        1 for job in self._jobs.values()
+                        if job.status is JobStatus.QUEUED and job.capability == submission.capability
+                        and job.serving is not None
+                        and job.serving.deployment_revision == submission.serving.deployment_revision
                     )
+                    if queued >= queue_depth:
+                        raise OverloadedError(
+                            "all compatible serving deployments are at capacity"
+                        )
 
             self._sequence += 1
             record = JobRecord(

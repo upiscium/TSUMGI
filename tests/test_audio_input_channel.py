@@ -724,3 +724,64 @@ async def test_real_postgres_rejects_generic_unstaged_audio_before_database_writ
     with psycopg.connect(isolated_database) as connection:
         count = connection.execute("SELECT count(*) FROM jobs").fetchone()[0]
     assert count == 0
+
+
+class OverloadedThenFits:
+    def __init__(self, refusals):
+        self.refusals = refusals
+        self.kwargs = []
+
+    def submit_job(self, submission, **kwargs):
+        from tsumgi.control.repository import OverloadedError
+        self.kwargs.append(kwargs)
+        if len(self.kwargs) <= self.refusals:
+            raise OverloadedError("private")
+        return SimpleNamespace(job_id="job-after-wait")
+
+
+def test_an_overload_refusal_deletes_the_first_input_unless_it_is_retained(tmp_path):
+    from tsumgi.control.repository import OverloadedError
+    channel = make_channel(tmp_path, OverloadedThenFits(10))
+    ref = channel.stage(WAV)
+    with pytest.raises(OverloadedError):
+        channel.submit(transcribe_submission(), artifact_uri=ref["uri"])
+    assert channel.spool._records == {} and channel._inputs == {}
+
+
+def test_a_retained_input_survives_overload_and_the_same_submission_is_admitted_later(tmp_path):
+    """#318: STT admission wait holds the staged input; an overloaded submission inserts no Job."""
+    from tsumgi.control.repository import OverloadedError
+    repo = OverloadedThenFits(2)
+    channel = make_channel(tmp_path, repo)
+    ref = channel.stage(WAV)
+    submission = transcribe_submission()
+    for _ in range(2):
+        with pytest.raises(OverloadedError):
+            channel.submit(submission, artifact_uri=ref["uri"], retain_on_overload=True, queue_depth=2)
+        assert len(channel.spool._records) == 1  # still held
+    job = channel.submit(submission, artifact_uri=ref["uri"], retain_on_overload=True, queue_depth=2)
+    assert job.job_id == "job-after-wait"
+    assert all(k == {"queue_depth": 2} for k in repo.kwargs)
+
+
+def test_discard_unadmitted_removes_a_held_input_but_never_a_bound_one(tmp_path):
+    from tsumgi.control.repository import OverloadedError
+    channel = make_channel(tmp_path, OverloadedThenFits(1))
+    ref = channel.stage(WAV)
+    with pytest.raises(OverloadedError):
+        channel.submit(transcribe_submission(), artifact_uri=ref["uri"], retain_on_overload=True)
+    channel.discard_unadmitted(ref["uri"])
+    assert channel.spool._records == {} and channel._inputs == {}
+    channel.discard_unadmitted(ref["uri"])  # already gone: nothing to do
+    other = channel.stage(WAV)
+    channel.submit(transcribe_submission("input-r2"), artifact_uri=other["uri"])  # admitted: bound
+    with pytest.raises(ConflictError):
+        channel.discard_unadmitted(other["uri"])
+    assert len(channel.spool._records) == 1
+
+
+def test_the_default_submit_passes_nothing_new_to_the_repository(tmp_path):
+    repo = OverloadedThenFits(0)
+    channel = make_channel(tmp_path, repo)
+    channel.submit(transcribe_submission(), artifact_uri=channel.stage(WAV)["uri"])
+    assert repo.kwargs == [{}]

@@ -155,8 +155,16 @@ class AudioInputChannel:
                 "size_bytes": receipt["size"],
             }
 
-    def submit(self, submission: JobSubmission, *, artifact_uri: str):
+    def submit(
+        self, submission: JobSubmission, *, artifact_uri: str,
+        queue_depth: int = 0, retain_on_overload: bool = False,
+    ):
         """Bind a staged input to a Job; delete it if admission fails.
+
+        queue_depth is passed to the repository (a FIFO queue in Control, #318 G4 option C).
+        retain_on_overload keeps a first, overload-refused input for a retry of the same
+        submission (an overloaded submission inserts no Job); the caller then removes it with
+        discard_unadmitted when its wait ends without admission.
 
         The per-process lock serializes use of this input receipt. An unusual
         post-admission local filesystem failure must not roll back the DB Job:
@@ -217,15 +225,27 @@ class AudioInputChannel:
                 staged = replace(staged, submission=bound)
                 self._inputs[ident] = staged
             try:
-                recorded = self.repository.submit_job(bound)
+                recorded = self.repository.submit_job(
+                    bound, **({"queue_depth": queue_depth} if queue_depth else {}))
                 if staged.job_id is not None and recorded.job_id != staged.job_id:
                     raise ConflictError("audio input binding rejected")
             except StorageUnavailable:
                 # A lost COMMIT acknowledgement is not proof of rollback.
                 # Preserve input for the same idempotency key to reconcile.
                 raise
+            except OverloadedError:
+                # An overloaded submission inserts no Job. With retain_on_overload the first input
+                # is kept for a retry of the same submission; the caller discards it when done.
+                if first_attempt and not retain_on_overload:
+                    try:
+                        self.spool.delete(ident, scope=staged.scope)
+                    except (OSError, ValueError):
+                        pass
+                    else:
+                        del self._inputs[ident]
+                raise
             except (ConflictError, DeadlineExceededError, NoCompatibleDeployment,
-                    OverloadedError, ValueError, TypeError, KeyError):
+                    ValueError, TypeError, KeyError):
                 # Only a definitely rejected *first* request can be cleaned.
                 # Existing/pending admissions may already have committed.
                 if first_attempt:
@@ -287,6 +307,21 @@ class AudioInputChannel:
                 runtime_instance_epoch=runtime_instance_epoch,
             )
             return content
+
+    def discard_unadmitted(self, artifact_uri: str) -> None:
+        """Remove an input kept across overload-refused attempts; it never became a Job.
+
+        Only for a caller that saw a definite refusal. An input that is bound to a Job is refused.
+        """
+        ident = artifact_uri.removeprefix("tsumgi-audio-input:")
+        with self._lock:
+            staged = self._inputs.get(ident)
+            if staged is None:
+                return
+            if staged.job_id is not None:
+                raise ConflictError("audio input binding rejected")
+            self.spool.delete(ident, scope=staged.scope)
+            del self._inputs[ident]
 
     def discard(self, artifact_uri: str) -> None:
         ident = artifact_uri.removeprefix("tsumgi-audio-input:")
