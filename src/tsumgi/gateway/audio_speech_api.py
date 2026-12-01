@@ -49,6 +49,10 @@ class AudioSpeechLimits:
     # and at most max_admission_waiters requests wait; the rest get 429 at once.
     admission_wait_seconds: float = 0
     max_admission_waiters: int = 16
+    # A real FIFO queue in Control (#318 G4 option C): when every compatible Worker is full, up to
+    # this many Jobs per deployment wait QUEUED and are claimed in arrival order instead of getting
+    # an immediate 429. 0 keeps load shedding. A queued request still ends at request_timeout_seconds.
+    queue_depth: int = 0
 
     def __post_init__(self) -> None:
         if (type(self.admission_wait_seconds) not in (int, float)
@@ -60,6 +64,8 @@ class AudioSpeechLimits:
         if (type(self.retry_after_seconds) is not int
                 or not 1 <= self.retry_after_seconds <= 30):
             raise ValueError("invalid speech retry-after")
+        if type(self.queue_depth) is not int or not 0 <= self.queue_depth <= 1024:
+            raise ValueError("invalid speech queue depth")
         if type(self.output_bytes) is not int or not 46 <= self.output_bytes <= 16 * 1024 * 1024:
             raise ValueError("invalid speech output limit")
         if (type(self.max_pending_admissions) is not int
@@ -157,6 +163,7 @@ class AudioSpeechService:
                     return await asyncio.to_thread(
                         self.repository.submit_job, submission,
                         admission_deadline_at=submission.deadline_at,
+                        **({"queue_depth": self.limits.queue_depth} if self.limits.queue_depth else {}),
                     )
                 except OverloadedError:
                     if abort.is_set() or loop.time() >= wait_until:

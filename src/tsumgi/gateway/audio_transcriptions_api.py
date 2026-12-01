@@ -7,6 +7,7 @@ Worker download endpoint is installed here. Ownership below is process-local.
 from __future__ import annotations
 
 import asyncio
+import functools
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import math
@@ -55,6 +56,13 @@ class AudioTranscriptionsLimits:
     # means "not declared": admit as before. The serving identity is unchanged.
     accepted_sample_rates: tuple = ()
     accepted_channels: tuple = ()
+    # Queueing and waiting for admission (#318 G4). queue_depth: a real FIFO queue in Control, up to
+    # this many Jobs per deployment wait QUEUED when every Worker is full. admission_wait_seconds:
+    # bounded polling for a free slot; the staged input is HELD while waiting and removed when the
+    # wait ends without admission. Both default to 0 = the immediate 429 of before.
+    queue_depth: int = 0
+    admission_wait_seconds: float = 0
+    max_admission_waiters: int = 16
 
     def __post_init__(self) -> None:
         for name, allowed in (("accepted_sample_rates", range(8000, 48001)),
@@ -78,6 +86,14 @@ class AudioTranscriptionsLimits:
         if (type(self.retry_after_seconds) is not int
                 or not 1 <= self.retry_after_seconds <= 30):
             raise ValueError("invalid transcription retry-after")
+        if type(self.queue_depth) is not int or not 0 <= self.queue_depth <= 1024:
+            raise ValueError("invalid transcription queue depth")
+        if (type(self.admission_wait_seconds) not in (int, float)
+                or not math.isfinite(self.admission_wait_seconds)
+                or not 0 <= self.admission_wait_seconds <= 120
+                or type(self.max_admission_waiters) is not int
+                or not 0 <= self.max_admission_waiters <= 1024):
+            raise ValueError("invalid transcription admission wait")
         if type(self.text_bytes) is not int or not 1 <= self.text_bytes <= 1024 * 1024:
             raise ValueError("invalid transcription text limit")
         if (type(self.max_pending_admissions) is not int
@@ -160,6 +176,7 @@ class AudioTranscriptionsService:
         self.limits = limits
         self.in_flight = 0
         self.unresolved_outcomes = 0
+        self._waiters = 0
         self.cleanup_failures = 0
         self.operations: set[asyncio.Task] = set()
 
@@ -216,6 +233,47 @@ class AudioTranscriptionsService:
             # bounded by spool quota/TTL, not reported as successful cleanup.
             self.cleanup_failures += 1
 
+    async def _discard_unadmitted(self, uri) -> None:
+        """After a definite refusal that kept the input (a wait): the Job cannot exist."""
+        try:
+            await asyncio.to_thread(self.channel.discard_unadmitted, uri)
+        except Exception:
+            self.cleanup_failures += 1
+
+    async def _submit_waiting(self, submission, uri, abort, stop):
+        """channel.submit, retrying an overloaded admission for admission_wait_seconds.
+
+        An overloaded submission inserts no Job, so the same submission can be retried; the
+        staged input is kept for that (retain_on_overload) and the caller removes it when the wait
+        ends without admission. Waiters are bounded and polled, not FIFO (queue_depth is the FIFO).
+        """
+        loop = asyncio.get_running_loop()
+        retain = self.limits.admission_wait_seconds > 0
+        wait_until = min(stop, loop.time() + self.limits.admission_wait_seconds)
+        kwargs = {"artifact_uri": uri}
+        if self.limits.queue_depth:
+            kwargs["queue_depth"] = self.limits.queue_depth
+        if retain:
+            kwargs["retain_on_overload"] = True
+        waiting = False
+        try:
+            while True:
+                try:
+                    return await asyncio.to_thread(
+                        functools.partial(self.channel.submit, submission, **kwargs))
+                except OverloadedError:
+                    if not retain or abort.is_set() or loop.time() >= wait_until:
+                        raise
+                    if not waiting:
+                        if self._waiters >= self.limits.max_admission_waiters:
+                            raise
+                        self._waiters += 1
+                        waiting = True
+                await asyncio.sleep(min(0.25, max(0.0, wait_until - loop.time())))
+        finally:
+            if waiting:
+                self._waiters -= 1
+
     def _text(self, result) -> dict:
         # One unambiguous canonical JobResult.text, never arbitrary outputs,
         # artifacts, backend metadata, timestamps, or URLs in the HTTP envelope.
@@ -260,8 +318,10 @@ class AudioTranscriptionsService:
             expected = replace(submission, payload={**submission.payload, "audio_input": receipt})
             entered_submit = True
             try:
-                admitted = await asyncio.to_thread(self.channel.submit, submission, artifact_uri=uri)
+                admitted = await self._submit_waiting(submission, uri, abort, stop)
             except (DeadlineExceededError, OverloadedError, NoCompatibleDeployment) as exc:
+                if self.limits.admission_wait_seconds > 0:
+                    await self._discard_unadmitted(uri)
                 # Channel owns definite first-admission cleanup. Its deletion
                 # can itself fail; do not reach into its private receipt table.
                 code, status = ("deadline_exceeded", 408) if isinstance(exc, DeadlineExceededError) else (

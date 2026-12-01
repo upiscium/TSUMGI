@@ -191,7 +191,10 @@ class AudioGatewayProfile:
             {"file_bytes", "metadata_bytes", "request_bytes"} if stt
             else {"input_bytes", "request_bytes"}
         )
-        if limits.keys() != required_limits:
+        optional = set() if stt else {"input_chars"}
+        if not required_limits <= limits.keys() <= required_limits | optional:
+            raise _invalid_config("limits")
+        if "input_chars" in limits and not 1 <= limits["input_chars"] <= limits["input_bytes"]:
             raise _invalid_config("limits")
         content_bytes = (
             limits["file_bytes"] + limits["metadata_bytes"] if stt
@@ -334,6 +337,9 @@ def validate_speech_request(
         raise AudioGatewayError("invalid_request", "input")
     # Bound code points before allocating encoded bytes; then enforce UTF-8 bytes.
     _size(len(text), limits["input_bytes"], "input")
+    if "input_chars" in limits:
+        # The engine fails above this many characters whatever the bytes (#308 E2): refuse here.
+        _size(len(text), limits["input_chars"], "input")
     try:
         encoded_size = len(text.encode("utf-8"))
     except UnicodeEncodeError:

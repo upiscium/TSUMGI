@@ -358,12 +358,13 @@ def _validate_policy_shapes(value: dict) -> tuple:
     speech = AudioSpeechLimits(**_table(value.get("speech"), {
         "output_bytes", "request_timeout_seconds", "max_pending_admissions",
         "poll_interval_seconds",
-    }, frozenset({"retry_after_seconds", "admission_wait_seconds", "max_admission_waiters"})))
+    }, frozenset({"retry_after_seconds", "admission_wait_seconds", "max_admission_waiters", "queue_depth"})))
     transcriptions = AudioTranscriptionsLimits(**_table(value.get("transcriptions"), {
         "text_bytes", "request_timeout_seconds", "max_pending_admissions",
         "poll_interval_seconds",
     }, frozenset({
         "retry_after_seconds", "credit", "accepted_sample_rates", "accepted_channels",
+        "queue_depth", "admission_wait_seconds", "max_admission_waiters",
     })))
     _claim_lease(value, speech, transcriptions)
     _text_retention(value, _max_deadline(speech, transcriptions))
