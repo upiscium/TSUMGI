@@ -106,7 +106,7 @@ async def settle(runtime):
         await asyncio.gather(task, return_exceptions=True)
 
 
-def make_spec(tmp_path: Path, *, fault="none", gpu=False):
+def make_spec(tmp_path: Path, *, fault="none", gpu=False, recycle=0):
     model_dir = tmp_path / "synthetic-model"
     model_dir.mkdir()
     model_file = model_dir / "pinned_e160.safetensors"
@@ -182,6 +182,7 @@ def make_spec(tmp_path: Path, *, fault="none", gpu=False):
         boot_timeout_seconds=0.25,
         inference_timeout_seconds=0.7,
         stop_timeout_seconds=0.4,
+        recycle_after_jobs=recycle,
     )
     return spec
 
@@ -604,3 +605,39 @@ def test_clear_private_home_empties_contents_without_following_links(tmp_path):
     with pytest.raises(StyleBertRuntimeFailure):
         _clear_private_home(spec)
     _clear_private_home(SimpleNamespace(jvnv_inputs=None))
+
+
+@pytest.mark.asyncio
+async def test_child_is_recycled_after_the_job_limit_without_counting_a_failure(tmp_path):
+    """#310: the child's memory never plateaus, so it is replaced on a schedule."""
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, recycle=2))
+    await runtime.start()
+    first = runtime._proc
+    media = FakeMedia()
+    await runtime.executor().execute_audio(job(), media)
+    assert (await runtime.health()).ready and runtime._proc is first
+    await runtime.executor().execute_audio(job(), media)  # the second reply is still delivered
+    assert len(media.calls) == 2
+    health = await runtime.health()
+    assert health.state is RuntimeHealthState.STARTING and health.metadata["recovering"] is True
+    await settle(runtime)
+    assert (await runtime.health()).state is RuntimeHealthState.READY
+    assert runtime._proc is not None and runtime._proc is not first
+    assert runtime._recovery_failures == 0 and runtime._jobs_since_boot == 0
+    await runtime.executor().execute_audio(job(), media)  # serves again from the new child
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_no_recycling_when_the_limit_is_zero_and_bad_limits_are_refused(tmp_path):
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path))
+    await runtime.start()
+    first = runtime._proc
+    for _ in range(3):
+        await runtime.executor().execute_audio(job(), FakeMedia())
+    assert runtime._proc is first and (await runtime.health()).ready
+    await runtime.stop()
+    for index, bad in enumerate((-1, True, 100_001)):
+        (tmp_path / f"b{index}").mkdir()
+        with pytest.raises(ValueError):
+            make_spec(tmp_path / f"b{index}", recycle=bad)

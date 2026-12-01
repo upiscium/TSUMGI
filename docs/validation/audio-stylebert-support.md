@@ -37,7 +37,7 @@ On spica, the worst legal input (ASCII, the most expensive per byte) took 68.0 s
 | Finding | Result |
 | --- | --- |
 | S1 reproducible set | **Fixed.** `jvnv_requirements.lock` is in the package; `LOCK_SHA256` is its digest and `INTERPRETER_SHA256` is the `python3.11` of python-build-standalone 20251209. A test pins the file to the digest. Both hosts reproduced the digests. The serving identity changes. |
-| S2 RAM gate | **Fixed.** `required_host_ram_mb` and the compatibility floor are 16,384 (was 4,096). The child still grows without a measured plateau (11.1 GiB after 60 requests), so a long-running instance needs recycling; that is not implemented (see Open). |
+| S2 RAM gate | **Fixed.** `required_host_ram_mb` and the compatibility floor are 16,384 (was 4,096). The child still grows without a measured plateau (11.1 GiB after 60 requests), so a long-running instance needs recycling: the runtime now replaces the child after `RECYCLE_AFTER_JOBS` (20) successful jobs, see "Child recycling". |
 | S3 CPU slower than real time | **Not changed.** One thread stays the pinned design. RTF 2.2 (workstation) and 4.9 (shared LXC). Boot 20 s on the LXC against `boot_timeout_seconds=120`. |
 | S4 input limit does not bound cost | **Fixed.** The limit is 96 bytes (about 32 Japanese characters): the worst ASCII request took 68 s on the LXC. A request over the limit is refused at the Gateway (413). The serving identity changes. |
 | S5 every cancel restarts the Worker | **Fixed for the child.** After a failed, timed-out or cancelled inference the runtime closes admission, replaces the child and reports `STARTING` with `recovering`. The Worker health supervisor accepts that only from a runtime that declares `recovery_window_seconds`, only after it was READY once, and only for that window (boot plus stop timeouts plus 5 s); claims pause and nothing latches. Three failures in a row without a successful job, a failed cleanup, a shutdown in progress, or a recovery longer than the window still latch FAILED. Every other non-READY health still latches. Real engine: 5 cancels recovered on the same Worker (17 to 33 s). |
@@ -46,9 +46,19 @@ On spica, the worst legal input (ASCII, the most expensive per byte) took 68.0 s
 | S8 library logs request text | **Fixed in the child.** The native loader removes every library log handler; verified on the real engine (no log line with request text on stdout/stderr when run unredirected). The descriptors stay redirected to `/dev/null` as before. |
 | D4 (HOME state) for the child | **Fixed.** The child HOME is emptied before every start (the engine writes `.cache` and `.ses` there and preflight demands an empty HOME); a Worker restart no longer fails on it. |
 
+## Child recycling
+
+The child never reaches a memory plateau, so the managed runtime replaces it after a fixed number of
+successful jobs (`recycle_after_jobs`, 20 in the production manifest; 0 disables). The replacement
+reuses the bounded recovery window of S5: admission closes, the supervisor pauses claims with
+`recovering`, only the child is restarted with an emptied private HOME. It runs after the reply of
+the 20th job has been staged and is not counted as a failure (the three-failures limit is
+untouched). The 60-request run grew by about 2 GiB over its last 60 short requests (8.9 to 11.1 GiB), so 20 jobs keep a child well inside the 14 G unit limit; the number is an operator tuning point in the manifest, not part
+of the serving identity. Cost: one boot (about 20 s on the LXC) every 20 jobs, during which the
+profile is unavailable. Not yet observed on the production Worker.
+
 ## Open
 
-* A recycling policy for the growing child (for example after a number of jobs) is not decided.
 * spica cannot host JVNV next to the production Strata Worker without a memory cap: the Worker
   uses about 19 of 32 GiB and the child peaks above 11 GiB over a long run. These runs were capped at
   8 GiB and used short inputs.

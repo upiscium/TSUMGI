@@ -31,6 +31,8 @@ _DEMAND = ExecutionDemand(ModelDemand(_MODEL, "safetensors", ModelTopology.DENSE
 _VOICE = VoiceAlias("jvnv-f1-neutral", "0", "0", "ja", "CC-BY-SA-4.0",
                     "litagin / JVNV (CC BY-SA 4.0)")
 _SEMANTIC = audio_semantic_revision("model-tts", (_VOICE,))
+# Bound the child's unplateaued memory growth (#310): replace it after this many successful jobs.
+RECYCLE_AFTER_JOBS = 20
 # The real path: a Worker started from the Nix package imports this module through a symlink tree, and
 # the artifact checks refuse any symlink component (the runner is also executed by the child).
 _RUNNER = Path(__file__).resolve().with_name("jvnv_child.py")
@@ -166,5 +168,5 @@ class StyleBertManifestProvider:
             jvnv_inputs=assets.JvnvInputs(private_home=cfg.private_home, dependency_lock_path=cfg.dependency_lock_path,
                                          dictionary_directory=cfg.dictionary_directory,
                                          dictionary_sha256=cfg.dictionary_sha256),
-            boot_timeout_seconds=120, inference_timeout_seconds=90,
+            boot_timeout_seconds=120, inference_timeout_seconds=90, recycle_after_jobs=RECYCLE_AFTER_JOBS,
         ))
