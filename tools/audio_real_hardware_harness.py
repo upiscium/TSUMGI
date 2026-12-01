@@ -18,6 +18,7 @@ import httpx
 from tsumgi.audio import ArtifactSpool
 from tsumgi.audio.input_channel import AudioInputChannel
 from tsumgi.audio.output_channel import AudioOutputChannel
+from tsumgi.audio.disk_floor import DiskFloor
 from tsumgi.control import InMemoryControlRepository
 from tsumgi.control.api import create_app
 from tsumgi.gateway.audio import (
@@ -126,8 +127,10 @@ async def stack(kind):
     inp = AudioInputChannel(repo, ArtifactSpool(RUN / "spool-in", max_bytes=1 << 20, max_total_bytes=64 << 20,
                                                 max_artifacts=64, ttl_seconds=300),
                             max_bytes=1 << 20, max_decoded_bytes=960000, max_duration_seconds=30)
-    out = AudioOutputChannel(repo, ArtifactSpool(RUN / "spool-out", max_bytes=4 << 20, max_total_bytes=64 << 20,
-                                                 max_artifacts=64, ttl_seconds=300), max_bytes=4 << 20)
+    spool_out = Path(os.environ.get("SPOOL_OUT", str(RUN / "spool-out")))
+    floor = (DiskFloor(str(spool_out), int(os.environ["OUT_FLOOR"])) if os.environ.get("OUT_FLOOR") else None)
+    out = AudioOutputChannel(repo, ArtifactSpool(spool_out, max_bytes=4 << 20, max_total_bytes=64 << 20,
+                                                 max_artifacts=64, ttl_seconds=300), max_bytes=4 << 20, disk_floor=floor)
     app = create_app(repo, client_token="client-token-x", worker_token="worker-token-x",
                      audio_input_channel=inp, audio_output_channel=out)
     ingress = AudioIngressLimits(request_bytes=2 << 20, input_bytes=1 << 20, file_bytes=1 << 20, metadata_bytes=4096,
@@ -154,7 +157,8 @@ async def stack(kind):
         app.include_router(create_audio_speech_router(
             AudioProfileCatalog((profiles["tts"],)), repo, out, client_auth="bearer", client_token="audio-token-xxxx",
             ingress_limits=ingress, limits=AudioSpeechLimits(output_bytes=4 << 20, request_timeout_seconds=60,
-                                                            max_pending_admissions=1, poll_interval_seconds=0.05)))
+                                                            max_pending_admissions=int(os.environ.get("MAX_PENDING", "1")), poll_interval_seconds=0.05,
+                                                            queue_depth=int(os.environ.get("QUEUE_DEPTH", "0")))))
         toml_path = toml
     elif kind == "jvnv":
         home = RUN / "home-jvnv"
@@ -177,7 +181,8 @@ async def stack(kind):
         app.include_router(create_audio_speech_router(
             AudioProfileCatalog((profiles["tts"],)), repo, out, client_auth="bearer", client_token="audio-token-xxxx",
             ingress_limits=ingress, limits=AudioSpeechLimits(output_bytes=4 << 20, request_timeout_seconds=150,
-                                                            max_pending_admissions=1, poll_interval_seconds=0.05)))
+                                                            max_pending_admissions=int(os.environ.get("MAX_PENDING", "1")), poll_interval_seconds=0.05,
+                                                            queue_depth=int(os.environ.get("QUEUE_DEPTH", "0")))))
         toml_path = toml
     else:
         home = RUN / "home-stt"
@@ -203,7 +208,8 @@ async def stack(kind):
         app.include_router(create_audio_transcriptions_router(
             AudioProfileCatalog((profiles["stt"],)), repo, inp, client_auth="bearer", client_token="audio-token-xxxx",
             ingress_limits=ingress, limits=AudioTranscriptionsLimits(
-                text_bytes=16384, request_timeout_seconds=60, max_pending_admissions=1, poll_interval_seconds=0.05)))
+                text_bytes=16384, request_timeout_seconds=60, max_pending_admissions=int(os.environ.get("MAX_PENDING", "1")), poll_interval_seconds=0.05,
+                                                            queue_depth=int(os.environ.get("QUEUE_DEPTH", "0")))))
         toml_path = toml
     reg = []
 
@@ -281,6 +287,26 @@ async def main(kind):
                         cer=None if c is None else round(c, 3), exact=(c == 0.0), gpu_peak_mib=sampler.peak)
             OUT["cer_mean"] = round(sum(cers) / max(1, len(cers)), 4)
             OUT["rtf"] = round(rtf_n / max(1e-9, rtf_d), 4)
+        if os.environ.get("CONCURRENT") and kind in ("tts", "jvnv"):
+            n = int(os.environ["CONCURRENT"])
+            body = {"model": MODEL_ID[kind], "voice": VOICE_ID[kind], "response_format": "wav",
+                    "input": SENTENCES[int(os.environ.get("CONCURRENT_SENTENCE", "7"))]}
+            t0 = time.time()
+            starts, ends = {}, {}
+
+            async def one(i):
+                await asyncio.sleep(i * 0.15)  # staggered, so the arrival order is known
+                starts[i] = time.time() - t0
+                r = await cl.post("/v1/audio/speech", headers=hdr, json=body)
+                ends[i] = time.time() - t0
+                return i, r.status_code, r.headers.get("retry-after")
+
+            results = await asyncio.gather(*(one(i) for i in range(n)))
+            ok = sorted((i for i, st, _ in results if st == 200), key=lambda i: ends[i])
+            log("concurrent", n=n, statuses=[st for _, st, _ in results],
+                completion_order_of_200=ok, in_arrival_order=ok == sorted(ok),
+                seconds=[round(ends[i], 1) for i in range(n)],
+                retry_after=[ra for _, st, ra in results if st == 429][:1])
         if os.environ.get("WORST_CASE") and kind in ("tts", "jvnv"):
             n = int(os.environ.get("WORST_ASCII", "128"))
             cases = ((f"ascii{n}", ("hello world " * 12)[:n]), ("jp42", ("今日はいい天気ですね。明日の朝、公園を散歩します。" * 3)[:42]))
