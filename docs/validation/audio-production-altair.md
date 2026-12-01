@@ -60,3 +60,23 @@ additive and needs no reversal. Stopping `tsumgi-audio-stt` frees its VRAM.
   Worker restart (both came back `ready`); STT queueing under concurrent load on this GPU was not
   measured.
 * A real ENOSPC on the spool disk (the floor check exists, see `audio-e2e-181.md`).
+
+## Addendum: v0.5.1 and child recycling (2026-12-01)
+
+* altair's audio units now run the v0.5.1 installer profile. The JVNV Worker first failed to start
+  (`Style-Bert-VITS2 manifest configuration is invalid`): its serving manifest still carried the
+  v0.5.0 identity. **The v0.5.1 release notes were wrong to say that no serving identity changes**
+  (erratum posted on both GitHub releases): the recycling interval is part of the JVNV execution
+  configuration and the adapter digests, so `jvnv-f1` moved from `9ba60fa1…` to `79eaf483…`
+  (execution config `ae8a0ebf…` to `a82236e1…`). VOICEVOX and STT are unchanged.
+* Fix applied in production: manifests regenerated on altair, the reviewed catalog replaced on
+  Control (backup under `/etc/tsumgi/rollback/pre-v051-*`), Control restarted while idle, JVNV
+  Worker started and `ready`. Only the JVNV entries of the catalog differ.
+* Recycling check through the public gateway: 25 sequential `jvnv-f1` requests all ended 200
+  (one needed a retry). After the 20th job the Worker logged `Runtime is recovering; claims paused
+  for at most 127 s`, and a new child process (fresh RSS about 2.5 GiB) was serving again within
+  about a minute.
+* **Cost seen by a client:** request 21, sent while the child was being replaced, got **502** once;
+  the retry succeeded. So every 20 jobs one request can fail during the replacement window. This is
+  not yet smoothed over (queueing a request through the window, or recycling only when idle for a
+  moment, would need a decision).
