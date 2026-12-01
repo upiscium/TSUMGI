@@ -113,7 +113,7 @@ class StyleBertManifestConfig:
         return ServingDeploymentDeclaration(dep, (ServingContract(
             deployment_revision=dep.revision, capability="audio.synthesize", operation_schema=SPEECH_OPERATION_SCHEMA,
             validation_evidence_sha256=self.validation_evidence_sha256, semantic_revision=_SEMANTIC,
-            features={"ja", "wav"}, limits={"request_bytes": 4096, "input_bytes": 128},
+            features={"ja", "wav"}, limits={"request_bytes": 4096, "input_bytes": 96},
         ),))
 
 
@@ -153,7 +153,7 @@ class StyleBertManifestProvider:
         )
         adapter = StyleBertVits2ProviderConfig(
             model, (StyleBertVits2Voice(_VOICE.alias, 0, "0", "Neutral"),), _SEMANTIC,
-            max_text_bytes=128, max_output_bytes=4 * 1024**2, max_duration_seconds=30,
+            max_text_bytes=96, max_output_bytes=4 * 1024**2, max_duration_seconds=30,
             synthesis_timeout_seconds=90,
         )
         return StyleBertOwnedManagedRuntime(config=StyleBertOwnedRuntimeSpec(

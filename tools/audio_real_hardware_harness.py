@@ -281,6 +281,21 @@ async def main(kind):
                         cer=None if c is None else round(c, 3), exact=(c == 0.0), gpu_peak_mib=sampler.peak)
             OUT["cer_mean"] = round(sum(cers) / max(1, len(cers)), 4)
             OUT["rtf"] = round(rtf_n / max(1e-9, rtf_d), 4)
+        if os.environ.get("WORST_CASE") and kind in ("tts", "jvnv"):
+            n = int(os.environ.get("WORST_ASCII", "128"))
+            cases = ((f"ascii{n}", ("hello world " * 12)[:n]), ("jp42", ("今日はいい天気ですね。明日の朝、公園を散歩します。" * 3)[:42]))
+            for label, text in cases:
+                t = time.time()
+                r = await cl.post("/v1/audio/speech", headers=hdr, json={
+                    "model": MODEL_ID[kind], "voice": VOICE_ID[kind], "input": text, "response_format": "wav"})
+                log("worst_case", label=label, bytes=len(text.encode()), status=r.status_code,
+                    seconds=round(time.time() - t, 2), audio_bytes=len(r.content))
+                for _ in range(120):  # allow a recovery between cases
+                    probe = await cl.post("/v1/audio/speech", headers=hdr, json={
+                        "model": MODEL_ID[kind], "voice": VOICE_ID[kind], "input": SENTENCES[0], "response_format": "wav"})
+                    if probe.status_code == 200:
+                        break
+                    await asyncio.sleep(1)
         if os.environ.get("PROBE_CANCEL") and kind in ("tts", "jvnv"):
             body = {"model": MODEL_ID[kind], "voice": VOICE_ID[kind], "response_format": "wav"}
             for rnd in range(int(os.environ["PROBE_CANCEL"])):

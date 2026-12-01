@@ -147,11 +147,11 @@ def test_shipped_lock_matches_the_reviewed_pin_and_python_is_pinned() -> None:
 
 
 def test_serving_limits_bound_cost_and_host_ram_covers_the_measured_peak() -> None:
-    # #310 S2/S4: 128 bytes keep a CPU request well inside the 90 s timeout (measured), and
+    # #310 S2/S4: 96 bytes keep the worst CPU request (ASCII) at 68 s of the 90 s timeout on the 1080 Ti host (128 bytes took 87 s), and
     # a child grew to about 11 GiB over 60 requests, so the host gate is 16 GiB.
     from tsumgi.runtime.providers import jvnv_child, style_bert_vits2_manifest as m
-    assert jvnv_child.TEXT_LIMIT == 128
+    assert jvnv_child.TEXT_LIMIT == 96
     import inspect
     src = inspect.getsource(m)
-    assert '"input_bytes": 128' in src and "max_text_bytes=128" in src
+    assert '"input_bytes": 96' in src and "max_text_bytes=96" in src
     assert "required_host_ram_mb=16384" in src and "host_ram_mb >= 16384" in src

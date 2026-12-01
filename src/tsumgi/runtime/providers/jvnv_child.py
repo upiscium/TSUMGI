@@ -12,7 +12,7 @@ import uuid
 from pathlib import Path
 
 LIMIT = 32 * 1024
-TEXT_LIMIT = 128
+TEXT_LIMIT = 96
 VOICE = "jvnv-F1-jp"
 STYLE = "Neutral"
 RATE = 44100

@@ -38,9 +38,9 @@ class RunnerTests(unittest.TestCase):
                 child.read_frame(io.BytesIO(wire))
 
     def test_text_is_bounded_utf8(self):
-        child._text("あ" * 42)
+        child._text("あ" * 32)
         child._text("valid whitespace inside")
-        for text in ("あ" * 43, "", " \t ", "　", "\ud800"):
+        for text in ("あ" * 33, "", " \t ", "　", "\ud800"):
             with self.subTest(text=repr(text)), self.assertRaises(ValueError):
                 child._text(text)
 
