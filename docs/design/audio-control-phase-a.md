@@ -139,3 +139,12 @@ to anyone with database access or backups made in that window, and are returned 
 `GET /v1/jobs/{id}`; redaction does not rewrite earlier backups. A later request
 with the same idempotency key no longer matches the redacted payload (Gateway keys
 are random per request).
+
+## Where an owned audio Worker connects (v0.4.4)
+
+An owned audio Worker (VOICEVOX, Style-Bert-VITS2, faster-whisper-ja) refuses a `control_url` that is
+neither the local loopback (`http://127.0.0.1:<port>`) nor a plain `https://<host>[:<port>]` authority
+(no user info, path, query or fragment). The https form is how the other Workers reach the site's
+Control through its reverse proxy, so a GPU or CPU Worker on another host can serve audio. Plain
+`http` to a non-loopback address is still refused. The Worker health endpoint stays on `127.0.0.1`, one
+slot per Worker is still required, and Parakeet keeps its loopback-only requirement.

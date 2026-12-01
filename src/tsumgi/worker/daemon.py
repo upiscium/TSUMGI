@@ -8,6 +8,7 @@ import contextlib
 import json
 import os
 import re
+from urllib.parse import urlsplit
 import signal
 import tomllib
 from typing import Any
@@ -347,6 +348,28 @@ def _require_runtime_concurrency(
         raise RuntimeError("dual runtime requires max_concurrency=1")
 
 
+def _audio_control_url_ok(value) -> bool:
+    """The Control an owned audio Worker may talk to.
+
+    The local loopback over http, as before, or a plain https authority like the other Workers use
+    (TLS to the site's Control address; no user info, path, query or fragment).
+    """
+    text = str(value)
+    local = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", text)
+    if local is not None:
+        return int(local[1]) <= 65535
+    try:
+        parsed = urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return False
+    host = parsed.hostname or ""
+    return (parsed.scheme == "https" and text == "https://" + host + ("" if port is None else f":{port}")
+            and len(host) <= 253
+            and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*", host) is not None
+            and (port is None or 1 <= port <= 65535))
+
+
 def _require_owned_speech_worker(deployment, declaration, spec, section) -> None:
     # Explicit owned CPU lanes only. Never substitute the other synth provider.
     provider = getattr(deployment, "provider_id", None)
@@ -354,11 +377,10 @@ def _require_owned_speech_worker(deployment, declaration, spec, section) -> None
     if provider not in _OWNED_CPU_SPEECH and serving_id not in _OWNED_CPU_SPEECH:
         return
     slots = section.get("max_concurrency", 1)
-    control = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", str(section["control_url"]))
     if (provider != serving_id or spec.capabilities != {"audio.synthesize"}
             or spec.resources != ResourceShape() or spec.gpu_uuids or spec.accelerators
             or type(slots) is not int or slots != 1
-            or control is None or int(control[1]) > 65535
+            or not _audio_control_url_ok(section["control_url"])
             or section.get("health_host", "127.0.0.1") != "127.0.0.1"):
         raise RuntimeError("owned speech requires matching manifests and a dedicated loopback CPU Worker")
 
@@ -385,13 +407,12 @@ def _require_faster_whisper_worker(deployment, declaration, spec, section) -> No
     serving_id = getattr(getattr(declaration, "deployment", None), "provider_id", None)
     if FASTER_WHISPER_PROVIDER_ID not in (provider, serving_id):
         return
-    local = re.fullmatch(r"http://127\.0\.0\.1:([1-9][0-9]{0,4})", str(section["control_url"]))
     slots = section.get("max_concurrency", 1)
     if (provider != serving_id or spec.capabilities != {"audio.transcribe"}
             or spec.resources.gpu_count != 1 or len(spec.gpu_uuids) != 1
             or type(slots) is not int or slots != 1
             or section.get("gpu_preflight", True) is not True
-            or local is None or int(local[1]) > 65535
+            or not _audio_control_url_ok(section["control_url"])
             or section.get("health_host", "127.0.0.1") != "127.0.0.1"):
         raise RuntimeError("Faster-Whisper requires matching manifests and a dedicated loopback single-GPU Worker")
 
