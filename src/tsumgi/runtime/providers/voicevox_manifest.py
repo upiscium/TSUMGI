@@ -42,6 +42,8 @@ _DEMAND = ExecutionDemand(ModelDemand(_MODEL, "vvm", ModelTopology.DENSE),
                           ResidencyPolicy.CPU_GPU_HYBRID, GPUTopology.NONE)
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _INPUT_BYTES = 8192
+# The pinned 0.26.2 engine answers HTTP 500 above 2,730 characters (#308 E2); the contract says so.
+_INPUT_CHARS = 2730
 
 
 def _invalid() -> ValueError:
@@ -114,7 +116,7 @@ class VoicevoxProviderConfig:
             deployment_revision=deployment.revision, capability="audio.synthesize",
             operation_schema=SPEECH_OPERATION_SCHEMA, semantic_revision=_SEMANTIC,
             validation_evidence_sha256=self.validation_evidence_sha256, features={"ja", "wav"},
-            limits={"input_bytes": _INPUT_BYTES, "request_bytes": 16384},
+            limits={"input_bytes": _INPUT_BYTES, "input_chars": _INPUT_CHARS, "request_bytes": 16384},
         ),))
 
 
