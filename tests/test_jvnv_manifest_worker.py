@@ -184,7 +184,7 @@ def _setup(tmp_path: Path, monkeypatch, *, hold=False, fault="none"):
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     monkeypatch.setattr(daemon, "discover_runtime_host_facts",
-                        lambda: RuntimeHostFacts(cpu_count=4, host_ram_mb=8192, architecture="x86_64"))
+                        lambda: RuntimeHostFacts(cpu_count=4, host_ram_mb=32768, architecture="x86_64"))
     monkeypatch.setenv("TSUMGI_WORKER_TOKEN", "synthetic-token")
     # Keep the lease shorter than the request deadline: otherwise the
     # repository correctly caps both the initial expiry and its renewal.
