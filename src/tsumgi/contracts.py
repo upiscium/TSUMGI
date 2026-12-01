@@ -146,6 +146,11 @@ class WorkerSpec:
     accelerators: tuple[AcceleratorDevice, ...] = ()
     capabilities: frozenset[str] = field(default_factory=frozenset)
     labels: Mapping[str, str] = field(default_factory=dict)
+    # Sub workers (one GPU shared by several Workers). gpu_budget_mb is the VRAM this Worker declares for
+    # itself; gpu_parent_id names the Worker that owns the GPU when this one is a sub worker. Both None keeps
+    # the exclusive-GPU behaviour. Control checks that the declared budgets of a GPU never exceed its capacity.
+    gpu_parent_id: str | None = None
+    gpu_budget_mb: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "worker_id", _require_nonblank(self.worker_id, "worker_id"))
@@ -171,6 +176,20 @@ class WorkerSpec:
             raise ValueError(
                 "gpu_uuids count must equal resources.gpu_count for a GPU worker"
             )
+
+        if self.gpu_parent_id is not None:
+            object.__setattr__(self, "gpu_parent_id", _require_nonblank(self.gpu_parent_id, "gpu_parent_id"))
+            if self.gpu_parent_id == self.worker_id:
+                raise ValueError("a Worker cannot be its own GPU parent")
+            if self.gpu_budget_mb is None:
+                raise ValueError("a sub worker must declare gpu_budget_mb")
+        if self.gpu_budget_mb is not None:
+            if (type(self.gpu_budget_mb) is not int or self.gpu_budget_mb < 1
+                    or self.resources.gpu_count != 1
+                    or self.gpu_budget_mb > self.resources.max_single_gpu_vram_mb):
+                raise ValueError(
+                    "gpu_budget_mb must be a positive integer within the VRAM of a single-GPU Worker"
+                )
 
         if accelerators:
             if len(accelerators) != self.resources.gpu_count:

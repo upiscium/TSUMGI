@@ -54,6 +54,9 @@ def worker_spec_to_dict(value: WorkerSpec) -> dict[str, Any]:
             "total_vram_mb": value.resources.total_vram_mb,
             "max_single_gpu_vram_mb": value.resources.max_single_gpu_vram_mb,
         },
+        # Present only for a Worker that shares its GPU, so a plain Worker's wire form is unchanged.
+        **({} if value.gpu_budget_mb is None else {"gpu_budget_mb": value.gpu_budget_mb}),
+        **({} if value.gpu_parent_id is None else {"gpu_parent_id": value.gpu_parent_id}),
     }
 
 
@@ -80,6 +83,8 @@ def worker_spec_from_dict(value: Mapping[str, Any]) -> WorkerSpec:
             total_vram_mb=int(resource.get("total_vram_mb") or 0),
             max_single_gpu_vram_mb=int(resource.get("max_single_gpu_vram_mb") or 0),
         ),
+        gpu_parent_id=data.get("gpu_parent_id"),
+        gpu_budget_mb=data.get("gpu_budget_mb"),
     )
 
 

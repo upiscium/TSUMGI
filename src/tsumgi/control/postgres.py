@@ -61,6 +61,7 @@ from .repository import (
     RepositoryError,
     StorageUnavailable,
     OFFLINE_REASON_KEY,
+    assert_gpu_available,
     RECOVERABLE_OFFLINE_REASON,
     _assert_audio_artifact_attempt,
     _assert_worker_epoch,
@@ -533,6 +534,8 @@ class PostgresControlRepository:
                 total_vram_mb=int(row.get("total_vram_mb") or 0),
                 max_single_gpu_vram_mb=int(row.get("max_single_gpu_vram_mb") or 0),
             ),
+            gpu_parent_id=row.get("gpu_parent_id"),
+            gpu_budget_mb=row.get("gpu_budget_mb"),
         )
         return WorkerRecord(
             spec=spec,
@@ -1040,9 +1043,9 @@ class PostgresControlRepository:
         gpu_uuids = list(registration.spec.gpu_uuids)
         if not gpu_uuids:
             return None
-        row = connection.execute(
+        rows = connection.execute(
             """
-            SELECT id
+            SELECT *
             FROM workers
             WHERE id <> %s
               AND (state <> 'offline' OR active_jobs > 0)
@@ -1052,11 +1055,12 @@ class PostgresControlRepository:
                   WHERE gpu_uuids ? requested.uuid
               )
             ORDER BY id
-            LIMIT 1
             """,
             (registration.spec.worker_id, _json(gpu_uuids)),
-        ).fetchone()
-        return None if row is None else str(row["id"])
+        ).fetchall()
+        # Overlap is allowed only for a declared GPU share whose budgets fit (raises ConflictError).
+        assert_gpu_available(registration.spec, [self._worker(row).spec for row in rows])
+        return None
 
     def register_worker(
         self, registration: WorkerRegistration, *, recovery: bool = False,
@@ -1145,12 +1149,12 @@ class PostgresControlRepository:
                     id, worker_class, capabilities, labels, gpu_uuids,
                     accelerators, gpu_count, total_vram_mb, max_single_gpu_vram_mb,
                     max_concurrency, state, metadata, serving, registered_at,
-                    last_seen_at, active_jobs, updated_at
+                    last_seen_at, active_jobs, updated_at, gpu_parent_id, gpu_budget_mb
                 ) VALUES (
                     %s, %s, %s, %s, %s,
                     %s, %s, %s, %s,
                     %s, 'online', %s, %s, %s,
-                    %s, %s, %s
+                    %s, %s, %s, %s, %s
                 )
                 ON CONFLICT (id) DO UPDATE SET
                     worker_class = EXCLUDED.worker_class,
@@ -1167,7 +1171,9 @@ class PostgresControlRepository:
                     serving = EXCLUDED.serving,
                     last_seen_at = EXCLUDED.last_seen_at,
                     active_jobs = EXCLUDED.active_jobs,
-                    updated_at = EXCLUDED.updated_at
+                    updated_at = EXCLUDED.updated_at,
+                    gpu_parent_id = EXCLUDED.gpu_parent_id,
+                    gpu_budget_mb = EXCLUDED.gpu_budget_mb
                 RETURNING *
                 """,
                 (
@@ -1201,6 +1207,8 @@ class PostgresControlRepository:
                     timestamp,
                     active_jobs,
                     timestamp,
+                    spec.gpu_parent_id,
+                    spec.gpu_budget_mb,
                 ),
             ).fetchone()
             return self._worker(row)

@@ -191,6 +191,8 @@ def _build_spec(section: dict[str, Any]) -> WorkerSpec:
         accelerators=accelerators,
         capabilities=capabilities,
         labels=labels,
+        gpu_parent_id=section.get("gpu_parent_id"),
+        gpu_budget_mb=section.get("gpu_budget_mb"),
     )
 
 
