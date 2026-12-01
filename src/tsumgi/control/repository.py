@@ -415,6 +415,47 @@ def _submission_matches(record: JobRecord, submission: JobSubmission) -> bool:
     return True
 
 
+
+def _shares_gpu(a, b) -> bool:
+    """True when two Worker specs are declared members of one GPU share: both declare a budget, they list the
+    same single GPU, and one is the other's parent or both have the same parent (sub workers, issue: GPU sharing)."""
+    return (a.gpu_budget_mb is not None and b.gpu_budget_mb is not None
+            and a.gpu_uuids == b.gpu_uuids
+            and (a.gpu_parent_id == b.worker_id or b.gpu_parent_id == a.worker_id
+                 or (a.gpu_parent_id is not None and a.gpu_parent_id == b.gpu_parent_id)))
+
+
+def assert_gpu_available(spec, owners) -> None:
+    """Raise ConflictError if registering `spec` would break GPU ownership.
+
+    `owners` are the specs of the other Workers that currently hold resources. An overlapping GPU is refused
+    unless it is a declared share (see _shares_gpu); a share must also fit: the declared VRAM budgets of the
+    whole group, this Worker included, may not exceed the GPU's VRAM. A sub worker needs its parent to be
+    registered on the same GPU. A Worker that declares nothing keeps the exclusive behaviour.
+    """
+    requested = set(spec.gpu_uuids)
+    if not requested:
+        return
+    group = []
+    for other in owners:
+        if not requested.intersection(other.gpu_uuids):
+            continue
+        if not _shares_gpu(spec, other):
+            raise ConflictError(f"GPU identity overlaps with worker {other.worker_id}")
+        group.append(other)
+    if spec.gpu_parent_id is not None:
+        parent = next((o for o in group if o.worker_id == spec.gpu_parent_id), None)
+        if parent is None or parent.gpu_parent_id is not None:
+            raise ConflictError("a sub worker needs its parent Worker registered on the same GPU")
+    if spec.gpu_budget_mb is None:
+        return
+    capacity = min([spec.resources.max_single_gpu_vram_mb] + [o.resources.max_single_gpu_vram_mb for o in group])
+    declared = spec.gpu_budget_mb + sum(o.gpu_budget_mb for o in group)
+    if declared > capacity:
+        raise ConflictError(
+            f"GPU VRAM budget exceeded: {declared} MiB declared of {capacity} MiB"
+        )
+
 class InMemoryControlRepository:
     """Deterministic reference implementation of control-plane semantics."""
 
@@ -718,17 +759,12 @@ class InMemoryControlRepository:
     def _assert_gpu_ownership_available(
         self, registration: WorkerRegistration, *, ignore_worker_id: str | None = None
     ) -> None:
-        requested = set(registration.spec.gpu_uuids)
-        if not requested:
-            return
-        for worker in self._workers.values():
-            if worker.worker_id == ignore_worker_id:
-                continue
-            owns_resources = worker.state is not WorkerState.OFFLINE or worker.active_jobs > 0
-            if owns_resources and requested.intersection(worker.spec.gpu_uuids):
-                raise ConflictError(
-                    f"GPU identity overlaps with worker {worker.worker_id}"
-                )
+        owners = [
+            worker.spec for worker in self._workers.values()
+            if worker.worker_id != ignore_worker_id
+            and (worker.state is not WorkerState.OFFLINE or worker.active_jobs > 0)
+        ]
+        assert_gpu_available(registration.spec, owners)
 
     def register_worker(
         self, registration: WorkerRegistration, *, recovery: bool = False,
