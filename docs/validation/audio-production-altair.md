@@ -80,3 +80,20 @@ additive and needs no reversal. Stopping `tsumgi-audio-stt` frees its VRAM.
   the retry succeeded. So every 20 jobs one request can fail during the replacement window. This is
   not yet smoothed over (queueing a request through the window, or recycling only when idle for a
   moment, would need a decision).
+
+## Addendum: v0.5.2 and the standby child (2026-12-01)
+
+* altair's audio units run the v0.5.2 installer profile. The notes stated the serving identity change up
+  front this time and it matched: only the JVNV entries of the reviewed catalog differ (`jvnv-f1`
+  deployment revision `79eaf483…` to `953e3a5c…`, execution config `a82236e1…` to `63527660…`);
+  VOICEVOX (`517a73b6…`) and STT (`4dbe5710…`) are unchanged.
+* Provisioning: `/var/lib/tsumgi-audio/jvnv-home-standby` (0700, owned by the Worker user) and the
+  same path in the JVNV unit's `ReadWritePaths`. The catalog was replaced on Control (backup under
+  `/etc/tsumgi/rollback/pre-v052-*`), Control restarted while no job was queued or running, then the
+  JVNV Worker came back `ready`. VOICEVOX and STT units were restarted onto the same profile.
+* Check through the public gateway: 45 sequential `jvnv-f1` requests, **all 200, no 502**. Two
+  recycles happened (after the 20th and 40th job). The child sampling every 3 s showed the old and the
+  new child side by side for about 15 s (about 2.7 GiB and 2.4 GiB RSS), the Worker never reported
+  `recovering`, and the journal has no failure or error line in that window.
+* Not measured: peak memory with a child near the 20-job size under heavier inputs, and a failed standby
+  boot on the real Worker (covered by unit tests only).
