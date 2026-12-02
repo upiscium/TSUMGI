@@ -55,7 +55,7 @@ reuses the bounded recovery window of S5: admission closes, the supervisor pause
 the 20th job has been staged and is not counted as a failure (the three-failures limit is
 untouched). The 60-request run grew by about 2 GiB over its last 60 short requests (8.9 to 11.1 GiB), so 20 jobs keep a child well inside the 14 G unit limit; the number is an operator tuning point in the manifest, not part
 of the serving identity. Cost: one boot (about 20 s on the LXC) every 20 jobs, during which the
-profile is unavailable. Not yet observed on the production Worker.
+profile is unavailable. Observed on the production Worker (v0.5.1): the 21st request arriving during the replacement got one 502, see the production record.
 
 ## Open
 
