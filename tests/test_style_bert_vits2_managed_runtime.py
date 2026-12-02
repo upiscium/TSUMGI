@@ -607,15 +607,74 @@ def test_clear_private_home_empties_contents_without_following_links(tmp_path):
     _clear_private_home(SimpleNamespace(jvnv_inputs=None))
 
 
+async def standby_done(runtime):
+    task = runtime._standby_task
+    if task is not None:
+        await asyncio.gather(task, return_exceptions=True)
+
+
 @pytest.mark.asyncio
-async def test_child_is_recycled_after_the_job_limit_without_counting_a_failure(tmp_path):
-    """#310: the child's memory never plateaus, so it is replaced on a schedule."""
+async def test_standby_child_takes_over_without_a_gap_and_the_old_one_is_retired(tmp_path):
+    """The next child boots while the first serves; the switch never closes admission."""
     runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, recycle=2))
     await runtime.start()
     first = runtime._proc
     media = FakeMedia()
     await runtime.executor().execute_audio(job(), media)
-    assert (await runtime.health()).ready and runtime._proc is first
+    assert runtime._proc is first
+    await runtime.executor().execute_audio(job(), media)  # the 2nd job starts the standby
+    health = await runtime.health()
+    assert health.state is RuntimeHealthState.READY and "recovering" not in health.metadata
+    runtime.executor()  # admission stayed open while the standby boots
+    await standby_done(runtime)
+    assert (await runtime.health()).ready
+    assert runtime._proc is not None and runtime._proc is not first
+    assert first.returncode is not None  # the old child is gone
+    assert runtime._recovery_failures == 0 and runtime._jobs_since_boot == 0
+    await runtime.executor().execute_audio(job(), media)  # served by the new child
+    assert len(media.calls) == 3
+    await runtime.stop()
+    assert runtime._proc is None
+
+
+@pytest.mark.asyncio
+async def test_failed_standby_boot_leaves_the_serving_child_and_retries_later(tmp_path, monkeypatch):
+    from dataclasses import replace
+    (tmp_path / "a").mkdir()
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path / "a", recycle=8))
+    (tmp_path / "b").mkdir()
+    bad = make_spec(tmp_path / "b", fault="boot_exit")
+    monkeypatch.setattr(runtime, "_standby_config", lambda: replace(bad, recycle_after_jobs=0))
+    await runtime.start()
+    first = runtime._proc
+    media = FakeMedia()
+    for _ in range(8):
+        await runtime.executor().execute_audio(job(), media)
+    await standby_done(runtime)
+    assert (await runtime.health()).ready and runtime._proc is first and first.returncode is None
+    assert runtime._jobs_since_boot == 3  # retried after _STANDBY_RETRY_JOBS more jobs, not at once
+    await runtime.executor().execute_audio(job(), media)  # still serves
+    await runtime.stop()
+
+
+@pytest.mark.asyncio
+async def test_stop_during_standby_boot_leaves_no_child(tmp_path):
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, recycle=1))
+    await runtime.start()
+    await runtime.executor().execute_audio(job(), FakeMedia())
+    assert runtime._standby_task is not None
+    await runtime.stop()
+    assert runtime._proc is None and runtime._standby_task.done()
+
+
+@pytest.mark.asyncio
+async def test_in_place_recycle_is_the_fallback_without_a_second_home(tmp_path, monkeypatch):
+    monkeypatch.setattr(StyleBertOwnedManagedRuntime, "_standby_config", lambda self: None)
+    runtime = StyleBertOwnedManagedRuntime(config=make_spec(tmp_path, recycle=2))
+    await runtime.start()
+    first = runtime._proc
+    media = FakeMedia()
+    await runtime.executor().execute_audio(job(), media)
     await runtime.executor().execute_audio(job(), media)  # the second reply is still delivered
     assert len(media.calls) == 2
     health = await runtime.health()
@@ -624,7 +683,6 @@ async def test_child_is_recycled_after_the_job_limit_without_counting_a_failure(
     assert (await runtime.health()).state is RuntimeHealthState.READY
     assert runtime._proc is not None and runtime._proc is not first
     assert runtime._recovery_failures == 0 and runtime._jobs_since_boot == 0
-    await runtime.executor().execute_audio(job(), media)  # serves again from the new child
     await runtime.stop()
 
 

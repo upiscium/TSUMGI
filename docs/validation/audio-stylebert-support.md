@@ -49,13 +49,26 @@ On spica, the worst legal input (ASCII, the most expensive per byte) took 68.0 s
 ## Child recycling
 
 The child never reaches a memory plateau, so the managed runtime replaces it after a fixed number of
-successful jobs (`recycle_after_jobs`, 20 in the production manifest; 0 disables). The replacement
-reuses the bounded recovery window of S5: admission closes, the supervisor pauses claims with
-`recovering`, only the child is restarted with an emptied private HOME. It runs after the reply of
-the 20th job has been staged and is not counted as a failure (the three-failures limit is
-untouched). The 60-request run grew by about 2 GiB over its last 60 short requests (8.9 to 11.1 GiB), so 20 jobs keep a child well inside the 14 G unit limit; the number is an operator tuning point in the manifest, not part
-of the serving identity. Cost: one boot (about 20 s on the LXC) every 20 jobs, during which the
-profile is unavailable. Observed on the production Worker (v0.5.1): the 21st request arriving during the replacement got one 502, see the production record.
+successful jobs (`recycle_after_jobs`, 20 in the production manifest; 0 disables).
+
+**Standby switch (default when a second HOME exists).** After the 20th job a second child is booted in
+the second private HOME (`<private_home>-standby`, an empty 0700 directory of the Worker user that the
+operator provisions, writable for the unit) while the first keeps serving; nothing is closed and no
+client sees a gap. When the standby is ready the runtime switches between two IPC calls (under the
+IPC lock) and retires the first child, and the two HOMEs swap roles. A failed standby boot leaves the
+serving child untouched and is retried after 5 more jobs. A failure of the serving child during the
+boot cancels the standby (the usual recovery applies). Peak memory is two children for the boot time
+(old about 5 to 6 GiB at 20 jobs, new about 2.5 GiB), inside the 14 G unit limit; the CPU is shared,
+so one job may run somewhat slower while the standby boots.
+
+**Fallback.** Without a usable second HOME the old behaviour stays: admission closes, only the child
+is replaced in place through the S5 recovery window (about 20 s unavailable, a request arriving then
+can get 502). Neither path counts as a failure.
+
+The interval and both HOMEs are deployment tuning, but the recycling interval and the runtime
+code enter the serving identity (see the v0.5.1 erratum).
+
+Measured basis: the 60-request run grew by about 2 GiB over its last 60 short requests (8.9 to 11.1 GiB), so 20 jobs keep a child well inside the 14 G unit limit. History: v0.5.1 shipped the in-place replacement only; on the production Worker the 21st request, arriving during the roughly 20 s replacement, got one 502 (see the production record). The standby switch removes that gap.
 
 ## Open
 
