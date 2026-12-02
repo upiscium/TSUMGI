@@ -18,7 +18,7 @@ import signal
 import stat
 import struct
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
@@ -48,6 +48,8 @@ _FRAME_LIMIT = 32 * 1024
 _FILE_LIMIT = 16 * 1024 * 1024 * 1024
 _PROTOCOL_VERSION = 1
 _MAX_RECOVERIES = 3  # consecutive failed inferences without a successful job before FAILED latches
+_STANDBY_RETRY_JOBS = 5  # a failed standby boot is retried after this many more successful jobs
+STANDBY_HOME_SUFFIX = "-standby"  # the second private HOME, provisioned next to the first (0700)
 
 
 def _clear_private_home(spec: "StyleBertOwnedRuntimeSpec") -> None:
@@ -430,6 +432,11 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         # replaced; the supervisor pauses claims for this window instead of latching.
         self._recovering = False
         self._recovery_failures = 0
+        self._standby_task: asyncio.Task | None = None
+        self._other_home: str | None = (
+            None if config.jvnv_inputs is None
+            else config.jvnv_inputs.private_home + STANDBY_HOME_SUFFIX
+        )
         self._jobs_since_boot = 0
         self.recovery_window_seconds = config.boot_timeout_seconds + config.stop_timeout_seconds + 5
         self._executor = _QualifiedStyleBertExecutor(
@@ -717,8 +724,65 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
 
     async def _recycle_if_due(self) -> None:
         limit = self._config.recycle_after_jobs
-        if limit and self._jobs_since_boot >= limit:
-            await self._recycle_child()
+        if not limit or self._jobs_since_boot < limit:
+            return
+        if self._standby_task is not None and not self._standby_task.done():
+            return
+        alt = self._standby_config()
+        if alt is None:
+            await self._recycle_child()  # no second HOME provisioned: replace in place
+        else:
+            self._standby_task = asyncio.create_task(self._standby_swap(alt))
+
+    def _standby_config(self) -> "StyleBertOwnedRuntimeSpec | None":
+        """Spec of the standby child: same contract, the other private HOME, never recycles itself."""
+        cfg = self._config
+        inputs = cfg.jvnv_inputs
+        if inputs is None:
+            return replace(cfg, recycle_after_jobs=0)
+        try:
+            info = Path(self._other_home).lstat()
+        except (OSError, TypeError):
+            return None
+        if (not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700
+                or info.st_uid != os.geteuid()):
+            return None
+        return replace(cfg, recycle_after_jobs=0,
+                       jvnv_inputs=replace(inputs, private_home=self._other_home))
+
+    async def _standby_swap(self, alt: "StyleBertOwnedRuntimeSpec") -> None:
+        """Boot a second child while the first keeps serving, then switch and retire the first.
+
+        Nothing is interrupted: a failed standby boot leaves the serving child untouched (retried
+        after `_STANDBY_RETRY_JOBS` more jobs); the switch itself happens between two IPC calls.
+        """
+        twin = StyleBertOwnedManagedRuntime(config=alt)
+        swapped = False
+        try:
+            try:
+                await twin.start()
+            except Exception:  # noqa: BLE001 - the serving child is unaffected
+                self._jobs_since_boot = max(0, self._config.recycle_after_jobs - _STANDBY_RETRY_JOBS)
+                return
+            async with self._ipc_lock:
+                if (self._released or self._state is not RuntimeHealthState.READY
+                        or self._proc is None or self._proc.returncode is not None):
+                    return
+                self._proc, twin._proc = twin._proc, self._proc
+                self._epoch, twin._epoch = twin._epoch, self._epoch
+                self._file_ids, twin._file_ids = twin._file_ids, self._file_ids
+                if alt.jvnv_inputs is not None:
+                    old_home = self._config.jvnv_inputs.private_home
+                    self._config = replace(self._config, jvnv_inputs=alt.jvnv_inputs)
+                    self._other_home = old_home
+                self._jobs_since_boot = 0
+                swapped = True
+        finally:
+            try:
+                await asyncio.shield(twin.stop())  # the failed twin or the retired first child
+            except Exception:  # noqa: BLE001 - cleanup of the retired child must be certain
+                if swapped:
+                    self._fail("stylebert_cleanup_uncertain")
 
     async def _recycle_child(self) -> None:
         """Planned replacement of the child after `recycle_after_jobs` successful jobs.
@@ -823,6 +887,10 @@ class StyleBertOwnedManagedRuntime(ManagedRuntime, StyleBertVits2AsyncModelApi):
         # Revoke admission before awaiting IPC/process cleanup.
         if self._state is not RuntimeHealthState.FAILED:
             self._state = RuntimeHealthState.STOPPED
+        standby = self._standby_task
+        if standby is not None and not standby.done():
+            standby.cancel()
+            await asyncio.gather(standby, return_exceptions=True)
         startup = self._startup
         if startup is not None and not startup.done():
             startup.cancel()
