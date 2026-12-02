@@ -68,6 +68,8 @@ can get 502). Neither path counts as a failure.
 The interval and both HOMEs are deployment tuning, but the recycling interval and the runtime
 code enter the serving identity (see the v0.5.1 erratum).
 
+Measured basis: the 60-request run grew by about 2 GiB over its last 60 short requests (8.9 to 11.1 GiB), so 20 jobs keep a child well inside the 14 G unit limit. History: v0.5.1 shipped the in-place replacement only; on the production Worker the 21st request, arriving during the roughly 20 s replacement, got one 502 (see the production record). The standby switch removes that gap.
+
 ## Open
 
 * spica cannot host JVNV next to the production Strata Worker without a memory cap: the Worker
