@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Mapping
-from dataclasses import replace
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from threading import RLock
-from typing import Protocol
+from typing import Any, Protocol
 from uuid import uuid4
 
 from ..execution import JobResult
@@ -58,6 +58,42 @@ from .audio_prepare import (
 # and failed-owner epoch transitions must remain fail-closed.
 OFFLINE_REASON_KEY = "_tsumgi_control_offline_reason"
 RECOVERABLE_OFFLINE_REASON = "heartbeat_timeout"
+
+
+@dataclass(frozen=True, slots=True)
+class JobUsage:
+    """Job counts of one (client, operation, deployment, model, status), for the operator console."""
+
+    capability: str
+    deployment_revision: str | None
+    # The model name in the result, only for deployments the caller does not know (older ones).
+    model: str | None
+    client_name: str | None
+    status: str
+    count_1h: int
+    count_7d: int
+    count_30d: int
+    first_at: datetime
+    last_at: datetime
+    # The error type (or, without one, its message) of the newest failed Job. It may be Worker text, so
+    # show only values with a known meaning.
+    last_error: str | None = None
+
+    @property
+    def failed_1h(self) -> int:
+        return self.count_1h if self.status == JobStatus.FAILED.value else 0
+
+
+@dataclass(frozen=True, slots=True)
+class ActiveJobs:
+    """Queued or running Jobs of one operation, for the operator console."""
+
+    capability: str
+    deployment_revision: str | None
+    status: str
+    count: int
+    oldest_started_at: datetime | None = None
+    client_name: str | None = None  # of the Job that has been running longest
 
 
 class RepositoryError(RuntimeError):
@@ -162,6 +198,12 @@ class ControlRepository(Protocol):
     def get_worker(self, worker_id: str) -> WorkerRecord: ...
 
     def list_workers(self) -> list[WorkerRecord]: ...
+
+    def job_usage(
+        self, *, known_deployments: Collection[str] = (), now: datetime | None = None
+    ) -> list[JobUsage]: ...
+
+    def active_jobs(self) -> list[ActiveJobs]: ...
 
     def set_worker_state(
         self,
@@ -1112,6 +1154,52 @@ class InMemoryControlRepository:
     def list_jobs(self) -> list[JobRecord]:
         with self._lock:
             return sorted(self._jobs.values(), key=lambda item: item.sequence)
+
+    def job_usage(
+        self, *, known_deployments: Collection[str] = (), now: datetime | None = None
+    ) -> list[JobUsage]:
+        """Job counts per client and operation. ``last_at`` looks at every Job, the counts at 30 days."""
+        timestamp = _aware(now)
+        known = frozenset(known_deployments)
+        groups: dict[tuple[Any, ...], list[JobRecord]] = {}
+        for job in self.list_jobs():
+            deployment = None if job.serving is None else job.serving.deployment_revision
+            model = None
+            if deployment not in known and job.result is not None:
+                alias = job.result.metadata.get("model_alias")
+                model = alias if isinstance(alias, str) else None
+            key = (job.capability, deployment, model, job.client_name, job.status.value)
+            groups.setdefault(key, []).append(job)
+        rows = []
+        for key, jobs in groups.items():
+            newest = max(jobs, key=lambda job: job.created_at)
+            within = [
+                sum(job.created_at >= timestamp - window for job in jobs)
+                for window in (timedelta(hours=1), timedelta(days=7), timedelta(days=30))
+            ]
+            error = None
+            if newest.status is JobStatus.FAILED and newest.error is not None:
+                error = newest.error.get("type") or newest.error.get("message")
+            oldest = min(job.created_at for job in jobs)
+            rows.append(JobUsage(*key, *within, oldest, newest.created_at, error))
+        return rows
+
+    def active_jobs(self) -> list[ActiveJobs]:
+        groups: dict[tuple[Any, ...], list[JobRecord]] = {}
+        for job in self.list_jobs():
+            if job.status in {JobStatus.QUEUED, JobStatus.RUNNING}:
+                deployment = None if job.serving is None else job.serving.deployment_revision
+                groups.setdefault((job.capability, deployment, job.status.value), []).append(job)
+        rows = []
+        for key, jobs in groups.items():
+            started = [job for job in jobs if job.started_at is not None]
+            oldest = min(started, key=lambda job: job.started_at) if started else None
+            rows.append(ActiveJobs(
+                *key, len(jobs),
+                None if oldest is None else oldest.started_at,
+                None if oldest is None else oldest.client_name,
+            ))
+        return rows
 
     def append_job_event(
         self,

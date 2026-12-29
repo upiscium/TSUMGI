@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from hashlib import sha256
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -52,9 +52,11 @@ from .models import (
     utc_now,
 )
 from .repository import (
+    ActiveJobs,
     ConflictError,
     DeadlineExceededError,
     EventBufferFull,
+    JobUsage,
     NoCompatibleDeployment,
     NotFoundError,
     OverloadedError,
@@ -1228,6 +1230,61 @@ class PostgresControlRepository:
         with self._connection() as connection:
             rows = connection.execute("SELECT * FROM workers ORDER BY id").fetchall()
         return [self._worker(row) for row in rows]
+
+    def job_usage(
+        self, *, known_deployments: Collection[str] = (), now: datetime | None = None
+    ) -> list[JobUsage]:
+        """Job counts per client and operation. ``last_at`` looks at every Job, the counts at 30 days.
+
+        The model alias is read only for deployments the caller does not know: it lives in the
+        result, which PostgreSQL would otherwise have to load for every Job.
+        """
+        timestamp = _aware(now)
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                WITH counted AS (
+                    SELECT capability, status, client_name, created_at, error,
+                           serving ->> 'deployment_revision' AS deployment_revision,
+                           CASE WHEN COALESCE(serving ->> 'deployment_revision', '') <> ALL (%s::text[])
+                                THEN result -> 'metadata' ->> 'model_alias' END AS model
+                    FROM jobs
+                )
+                SELECT capability, deployment_revision, model, client_name, status,
+                       count(*) FILTER (WHERE created_at >= %s) AS count_1h,
+                       count(*) FILTER (WHERE created_at >= %s) AS count_7d,
+                       count(*) FILTER (WHERE created_at >= %s) AS count_30d,
+                       min(created_at) AS first_at,
+                       max(created_at) AS last_at,
+                       (array_agg(COALESCE(error ->> 'type', error ->> 'message') ORDER BY created_at DESC)
+                           FILTER (WHERE status = 'failed'))[1] AS last_error
+                FROM counted
+                GROUP BY capability, deployment_revision, model, client_name, status
+                """,
+                (
+                    list(known_deployments),
+                    timestamp - timedelta(hours=1),
+                    timestamp - timedelta(days=7),
+                    timestamp - timedelta(days=30),
+                ),
+            ).fetchall()
+        return [JobUsage(**row) for row in rows]
+
+    def active_jobs(self) -> list[ActiveJobs]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT capability, serving ->> 'deployment_revision' AS deployment_revision, status,
+                       count(*) AS count,
+                       min(started_at) AS oldest_started_at,
+                       (array_agg(client_name ORDER BY started_at)
+                           FILTER (WHERE started_at IS NOT NULL))[1] AS client_name
+                FROM jobs
+                WHERE status IN ('queued', 'running')
+                GROUP BY capability, serving ->> 'deployment_revision', status
+                """
+            ).fetchall()
+        return [ActiveJobs(**row) for row in rows]
 
     def set_worker_state(
         self,

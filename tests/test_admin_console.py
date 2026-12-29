@@ -10,6 +10,7 @@ from tsumgi import AcceleratorDevice, ResourceShape, WorkerSpec
 from tsumgi.control import InMemoryControlRepository, WorkerRegistration
 from tsumgi.control.admin import create_admin_router, fit_inputs, worker_status
 from tsumgi.control.models import utc_now
+from tsumgi.control.overview import ConsoleNames, ConsoleProfile
 from tsumgi.control.model_check import (
     HuggingFaceClient,
     ModelCheckError,
@@ -109,6 +110,31 @@ async def test_workers_api_and_static_pages():
         assert page.status_code == 200 and page.headers["content-type"].startswith(kind), path
         assert "script-src 'self'" in page.headers["content-security-policy"]
         assert page.headers["x-content-type-options"] == "nosniff"
+
+
+@pytest.mark.asyncio
+async def test_overview_api_and_its_shared_count():
+    repo = InMemoryControlRepository()
+    register(repo, telemetry=snapshot())
+    counts = []
+    count = repo.job_usage
+    repo.job_usage = lambda **kwargs: counts.append(kwargs) or count(**kwargs)
+    app = FastAPI()
+    app.include_router(create_admin_router(
+        repo, profiles=[ConsoleProfile("m", "llm.chat", "sha256:" + "a" * 64)], names=ConsoleNames(machines={"Rack": ("spica",)}),
+    ))
+    for _ in range(3):
+        response = await call(app, "GET", "/admin/api/overview")
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+    assert [m["name"] for m in response.json()["machines"]] == ["Rack"]
+    assert response.json()["functions"][0]["state"] == "off"  # the Worker advertises no such deployment
+    assert counts == [{"known_deployments": frozenset({"sha256:" + "a" * 64})}]
+
+
+@pytest.mark.asyncio
+async def test_the_page_draws_no_placeholder_for_a_missing_fact():
+    script = (await call(app_for(InMemoryControlRepository()), "GET", "/admin/app.js")).text
+    assert "不明" not in script and "—" not in script
 
 
 @pytest.mark.asyncio

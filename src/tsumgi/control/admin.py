@@ -1,4 +1,4 @@
-"""Operator console: read-only Worker status and Hugging Face model checks.
+"""Operator console: what works, who uses it, and Hugging Face model checks. Read-only.
 
 The console is off unless ``[admin_ui] enabled = true``. With
 ``username`` and ``password_hash`` configured it requires HTTP Basic
@@ -16,9 +16,11 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Collection, Mapping
+import time
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
 import httpx
@@ -28,15 +30,16 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from ..transport import TELEMETRY_METADATA_KEY
 from .model_check import HuggingFaceClient, ModelCheckError, UpstreamError, check_model
 from .models import WorkerRecord, utc_now
-from .repository import ControlRepository
+from .overview import TELEMETRY_STALE_SECONDS, ConsoleNames, ConsoleProfile, build_overview
+from .repository import ControlRepository, JobUsage
 
 _STATIC = Path(__file__).with_name("admin_ui")
 _CSP = (
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
     "img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 )
-# Telemetry older than this is shown as stale rather than as a live value.
-TELEMETRY_STALE_SECONDS = 120.0
+# Counting reads the whole jobs table, so every open page shares one count for this long.
+USAGE_CACHE_SECONDS = 30.0
 MAX_REQUEST_BYTES = 4096
 MODEL_CHECK_TIMEOUT_SECONDS = 30.0
 _HOST_FIELDS = (
@@ -192,6 +195,8 @@ def create_admin_router(
     repository: ControlRepository,
     *,
     profile_names: Mapping[str, str] | None = None,
+    profiles: Sequence[ConsoleProfile] = (),
+    names: ConsoleNames | None = None,
     hf_client: HuggingFaceClient | None = None,
     allowed_hosts: Collection[str] | None = None,
     auth: Callable[[Request], None] | None = None,
@@ -220,6 +225,23 @@ def create_admin_router(
         now = utc_now()
         return [worker_status(r, now, profile_names) for r in repository.list_workers()]
 
+    known_deployments = frozenset(p.deployment_revision for p in profiles)
+    usage_cache: tuple[float, list[JobUsage]] | None = None
+    usage_lock = Lock()
+
+    def _usage() -> list[JobUsage]:
+        nonlocal usage_cache
+        with usage_lock:  # one count at a time, however many pages are open
+            if usage_cache is None or time.monotonic() - usage_cache[0] > USAGE_CACHE_SECONDS:
+                rows = repository.job_usage(known_deployments=known_deployments)
+                usage_cache = (time.monotonic(), rows)
+            return usage_cache[1]
+
+    def _overview() -> dict[str, Any]:
+        return build_overview(
+            repository.list_workers(), _usage(), repository.active_jobs(), profiles, names or ConsoleNames(), utc_now()
+        )
+
     def _page(name: str, media_type: str) -> Response:
         return FileResponse(
             _STATIC / name,
@@ -244,6 +266,10 @@ def create_admin_router(
     @router.get("/app.css", include_in_schema=False)
     async def stylesheet() -> Response:
         return _page("app.css", "text/css; charset=utf-8")
+
+    @router.get("/api/overview")
+    async def overview() -> JSONResponse:
+        return JSONResponse(await asyncio.to_thread(_overview), headers={"Cache-Control": "no-store"})
 
     @router.get("/api/workers")
     async def workers() -> JSONResponse:

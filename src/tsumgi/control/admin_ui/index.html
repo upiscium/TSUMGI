@@ -3,45 +3,53 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>TSUMGI Console</title>
+  <title>TSUMGI</title>
   <link rel="stylesheet" href="/admin/app.css">
 </head>
-<body>
-  <header class="top">
-    <h1>TSUMGI Console</h1>
-    <span id="updated" class="muted" role="status">読み込み中…</span>
+<body class="console">
+  <header class="bar">
+    <h1>TSUMGI</h1>
+    <nav class="views" aria-label="画面">
+      <a href="#now" id="tab-now">状態</a>
+      <a href="#usage" id="tab-usage">利用</a>
+      <a href="#model" id="tab-model">モデルを調べる</a>
+    </nav>
+    <p id="updated"></p>
   </header>
 
-  <nav class="tabs" role="tablist">
-    <button role="tab" id="tab-workers" aria-controls="view-workers" aria-selected="true">Worker の状態</button>
-    <button role="tab" id="tab-model" aria-controls="view-model" aria-selected="false">モデルの検証</button>
-  </nav>
-
   <main>
-    <section id="view-workers" role="tabpanel" aria-labelledby="tab-workers">
-      <p id="workers-error" class="banner error" hidden></p>
-      <div id="summary" class="summary"></div>
-      <div id="workers" class="cards"></div>
+    <section id="view-now" aria-labelledby="tab-now">
+      <div id="now" class="empty">読み込んでいます…</div>
     </section>
 
-    <section id="view-model" role="tabpanel" aria-labelledby="tab-model" hidden>
-      <form id="check-form" class="card">
-        <label for="hf-url">Hugging Face の URL</label>
-        <p class="muted">
-          モデルのページ、<code>/blob/…/ファイル.gguf</code> の URL、または <code>owner/repo</code> を入力します。
-          公開リポジトリの GGUF のみ対応します。重みのダウンロードや Worker の変更は行いません。
-        </p>
+    <section id="view-usage" aria-labelledby="tab-usage" hidden>
+      <div id="usage-head"></div>
+      <div class="choices">
+        <button type="button" id="days-7" aria-pressed="true">7日間</button>
+        <button type="button" id="days-30" aria-pressed="false">30日間</button>
+        <label id="bench-box" hidden><input type="checkbox" id="bench"> 計測も数える</label>
+      </div>
+      <div id="usage"></div>
+    </section>
+
+    <section id="view-model" aria-labelledby="tab-model" hidden>
+      <div class="lead">
+        <h2>モデルが載るか調べる</h2>
+        <p>Hugging Face の GGUF モデルが、どの機械に載るかを見積もります。ダウンロードも入れ替えもしません。</p>
+      </div>
+      <form id="check-form">
+        <label for="hf-url">モデルのページ、ファイルの URL、または owner/repo</label>
         <div class="row">
           <input id="hf-url" type="text" inputmode="url" autocomplete="off" spellcheck="false"
-                 placeholder="https://huggingface.co/unsloth/Qwen3.6-35B-A3B-MTP-GGUF" required>
-          <button type="submit" id="check-button">検証する</button>
+                 placeholder="owner/repo" required>
+          <button type="submit" id="check-button">調べる</button>
         </div>
       </form>
-      <p id="check-error" class="banner error" hidden></p>
+      <p id="check-error" class="alert bad" role="alert" hidden></p>
       <div id="check-result"></div>
     </section>
   </main>
-
+  <p id="toast" role="status" hidden></p>
   <script src="/admin/app.js"></script>
 </body>
 </html>
