@@ -20,13 +20,17 @@ def is_client_name(value: object) -> bool:
 
 
 def client_name_from_request(request: Any) -> str | None:
-    """The declared name, or None when it is absent, repeated or malformed."""
-    headers = getattr(request, "headers", None)
-    getlist = getattr(headers, "getlist", None)
-    values = getlist(CLIENT_NAME_HEADER) if callable(getlist) else ()
-    if len(values) != 1 or not is_client_name(values[0]):
+    """The declared name, or None when it is absent, repeated or malformed. Never raises for a request."""
+    # Read the raw ASGI headers: a scope without them is legal and must not fail a submission.
+    scope = getattr(request, "scope", None) or {}
+    values = [
+        value for name, value in scope.get("headers") or ()
+        if name.lower() == CLIENT_NAME_HEADER.encode("ascii")
+    ]
+    if len(values) != 1:
         return None
-    return values[0]
+    name = values[0].decode("latin-1")
+    return name if is_client_name(name) else None
 
 
 __all__ = ["CLIENT_NAME_HEADER", "client_name_from_request", "is_client_name"]

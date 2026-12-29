@@ -2,6 +2,7 @@
 import asyncio
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -15,7 +16,7 @@ from test_audio_speech_api import env as speech_env  # noqa: F401
 from test_audio_transcriptions_api import env as stt_env  # noqa: F401
 from tsumgi.control import ConflictError, InMemoryControlRepository, JobSubmission
 from tsumgi.control.api import create_app
-from tsumgi.control.client_name import is_client_name
+from tsumgi.control.client_name import client_name_from_request, is_client_name
 from tsumgi.transport import job_record_to_dict, job_request_from_record
 
 HEADER = "X-TSUMGI-Client"
@@ -161,3 +162,11 @@ def test_name_format(value, valid):
     if value is not None and not valid:
         with pytest.raises(ValueError, match="client_name"):
             JobSubmission("debug.echo", client_name=value)
+
+
+@pytest.mark.parametrize("request_", [
+    SimpleNamespace(), SimpleNamespace(scope={"type": "http"}),
+    SimpleNamespace(scope={"headers": [(b"x-tsumgi-client", b"\xff\xfe")]}),
+])
+def test_a_request_without_usable_headers_has_no_name(request_):
+    assert client_name_from_request(request_) is None
