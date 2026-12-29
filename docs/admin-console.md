@@ -1,7 +1,8 @@
 # Operator console
 
-A small read-only web console served by Control. It shows what each Worker
-is running and checks a Hugging Face model URL before anyone deploys it.
+A small read-only web console served by Control. It shows which functions
+work, on which machine and who used them, and checks a Hugging Face model URL
+before anyone deploys it.
 
 It never changes a Worker, a Job or a deployment. Swapping a model stays a
 manual, reviewed operation.
@@ -11,7 +12,7 @@ manual, reviewed operation.
 With `username` and `password_hash` set (below), every `/admin` route asks for
 HTTP Basic credentials, so the console can sit behind a public HTTPS proxy.
 Without them **there is no login**: anyone who can reach `/admin` can read every
-Worker's state and ask the Hugging Face API about a model, so treat it like an
+Worker's state and usage and ask the Hugging Face API about a model, so treat it like an
 internal dashboard:
 
 - It is **off** unless the Control config enables it.
@@ -105,18 +106,48 @@ shares one lockout, so set it when a proxy fronts Control. Better still, let
 only the proxy reach Control's port. Use it only over HTTPS: Basic credentials
 are not encrypted. Pair it with `allowed_hosts` when exposing the console.
 
-## Worker status
+## What it shows
 
-One card per registered Worker, refreshed every 5 seconds:
+The page has three views: what works now, who used it, and the model check. It draws only from
+`GET /admin/api/overview`, refreshed every 5 seconds.
 
-| Field | Source |
+- **Functions.** One line per thing a caller can use: each public chat model, and one line each for embedding,
+  decision, speech and transcription, however many models serve it. A line has the state, the last use and,
+  when opened, the route, the model names and the limits.
+- **Machines and GPUs.** Workers grouped by machine, each GPU with what uses it and its memory. A stopped
+  machine is one line with the time it stopped; its old readings are not shown.
+- **Usage.** Jobs of the last 7 or 30 days per client name (`X-TSUMGI-Client`, see
+  [Client names](control-plane.md#client-names)). Names that start with `bench-` are counted apart as
+  measurements. Jobs without a name are one line.
+
+**A fact nobody reported is left out.** The document has no key for it and the page draws no line, so there is
+no placeholder to interpret. GPU temperature appears only above 80 °C, free disk only below 10 GB and free
+memory only below 5 %, each as an alert. Failures in the last hour are an alert too. Its reason is shown only
+for errors with a fixed meaning; text from a Worker is never quoted.
+
+| State | Meaning |
 | --- | --- |
-| state, active jobs, capabilities, last seen | the Worker record in Control |
-| model, backend, context size | the Worker's runtime summary (heartbeat telemetry) |
-| profile name | the catalog entry whose deployment revision the Worker advertises |
-| GPU name and total VRAM | the registration |
-| VRAM used, GPU utilization, temperature | heartbeat telemetry (`nvidia-smi`) |
-| RAM, CPU count, free disk | heartbeat telemetry (the container as the Worker sees it) |
+| 使える / 処理中 | at least one Worker is online / has a running Job |
+| 止まっている | the Workers stopped answering |
+| 止めてある | the Workers were taken offline or shut down cleanly, are draining, or none is registered |
+
+"Last used" ignores measurements and looks at every Job. Counting reads the `jobs` table at most once every
+30 seconds, however many pages are open.
+
+### Names
+
+Control does not know which Workers share a machine, or what a model is for. Both names are optional:
+
+```toml
+[admin_ui.labels]                      # a public model, or a capability such as "text.embed"
+"my-chat-model" = "文章を作る"
+
+[admin_ui.machines]                    # a machine and its Workers
+"rack-1" = ["gpu-worker", "gpu-worker-audio"]
+```
+
+Without them a chat model is listed by its model name, and a Worker by its own id (a sub worker sits with the
+Worker that owns its GPU).
 
 ### Worker telemetry
 
@@ -133,8 +164,8 @@ telemetry_interval_seconds = 30   # 0 turns telemetry off
 Inside an LXC container, memory and CPU count describe the container, not the
 Proxmox host. The load average is collected but not shown: on Proxmox three
 containers on one node reported identical values, so it does not tell
-containers apart. A snapshot older than 120 s is shown as stale. A Worker that
-predates telemetry still appears, with the live values marked as unknown.
+containers apart. A snapshot older than 120 s is not shown. A Worker that sends
+no telemetry still appears, without live values.
 
 ## Model check
 
@@ -171,5 +202,6 @@ Limits, on purpose:
 | Route | Purpose |
 | --- | --- |
 | `GET /admin` | the page (`/admin/app.js`, `/admin/app.css` are its assets) |
+| `GET /admin/api/overview` | the document the page draws: functions, machines, alerts, usage |
 | `GET /admin/api/workers` | every Worker's status as JSON |
 | `POST /admin/api/model-check` | body `{"url": "..."}`; returns the check result |

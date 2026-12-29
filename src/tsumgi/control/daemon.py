@@ -22,6 +22,7 @@ from ..gateway.decision_api import (
 from .api import create_app
 from .audio_gateway_config import load_audio_gateway_config
 from .auth import ClientAuthMode
+from .overview import ConsoleProfile, catalog_profiles, names_from_config
 from .postgres import PostgresControlRepository
 from .worker_auth import load_worker_credentials
 
@@ -154,6 +155,10 @@ def build_app(config_path: str):
     admin_hosts = admin_section.get("allowed_hosts", [])
     if not isinstance(admin_hosts, list) or not all(isinstance(h, str) for h in admin_hosts):
         raise RuntimeError("admin_ui.allowed_hosts must be a list of host names")
+    try:
+        admin_names = names_from_config(admin_section)
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from None
     admin_auth = None
     admin_user = admin_section.get("username")
     admin_hash = admin_section.get("password_hash")
@@ -191,6 +196,7 @@ def build_app(config_path: str):
     if preparation_ttl is not None and worker_credentials is None:
         raise RuntimeError("audio_epoch_preparation requires worker_auth.mode = per-worker")
     profile_names: dict[str, str] = {}
+    console_profiles: list[ConsoleProfile] = []
     try:
         app = create_app(
             repository,
@@ -219,6 +225,7 @@ def build_app(config_path: str):
                 )
             catalog = load_chat_catalog(catalog_path)
             profile_names.update(_catalog_profile_names(catalog))
+            console_profiles.extend(catalog_profiles(catalog))
             app.include_router(
                 create_chat_router(
                     repository,
@@ -254,6 +261,7 @@ def build_app(config_path: str):
                 )
             embedding_catalog = load_embedding_catalog(catalog_path)
             profile_names.update(_catalog_profile_names(embedding_catalog))
+            console_profiles.extend(catalog_profiles(embedding_catalog))
             app.include_router(
                 create_embedding_router(
                     repository,
@@ -283,6 +291,7 @@ def build_app(config_path: str):
                 )
             decision_catalog = load_decision_catalog(catalog_path)
             profile_names.update(_catalog_profile_names(decision_catalog))
+            console_profiles.extend(catalog_profiles(decision_catalog))
             app.include_router(
                 create_decision_router(
                     repository,
@@ -299,6 +308,9 @@ def build_app(config_path: str):
             )
         for router in audio_routers:
             app.include_router(router)
+        if audio_config is not None:
+            profile_names.update(_catalog_profile_names(audio_config.catalog))
+            console_profiles.extend(catalog_profiles(audio_config.catalog))
         if admin_section.get("enabled", False):
             # Basic authentication when username and password_hash are set;
             # without them there is none (see control/admin.py). Off unless asked for.
@@ -308,6 +320,8 @@ def build_app(config_path: str):
                 create_admin_router(
                     repository,
                     profile_names=profile_names,
+                    profiles=console_profiles,
+                    names=admin_names,
                     allowed_hosts=admin_hosts,
                     auth=admin_auth,
                 )
