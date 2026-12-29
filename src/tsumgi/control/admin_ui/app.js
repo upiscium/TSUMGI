@@ -198,7 +198,9 @@ function renderUsage(d, now) {
     if (sumOf(u, "failed")) notes.push(`失敗 ${number(sumOf(u, "failed"))}${u.last_error ? `（最後の理由は「${u.last_error}」）` : ""}`);
     if (sumOf(u, "cancelled")) notes.push(`途中で取り消し ${number(sumOf(u, "cancelled"))}`);
     return el("article", { class: u.client ? "client" : "client quiet" },
-      el("h3", { class: "split" }, name, el("span", { class: "count" }, `${number(total(u))}回`)),
+      // The name sits in its own element so it can shrink and wrap (a bare text node in a flex row keeps
+      // its min-content width, and a long name pushed the count off a phone screen).
+      el("h3", { class: "split" }, el("span", null, name), el("span", { class: "count" }, `${number(total(u))}回`)),
       bar(total(u) / most, `${total(u)}回`),
       el("p", null, u.by.map((line) => `${line.label || "今は無いモデル"} ${number(line.count)}`).join("・")),
       el("p", { class: sumOf(u, "failed") ? "failed" : null }, notes.join("・")),

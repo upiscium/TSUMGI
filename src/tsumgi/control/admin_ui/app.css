@@ -62,7 +62,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 22px 20px 40px; }
 }
 .open:hover { background: var(--surface); }
 .open b { font-size: 17px; line-height: 1.4; }
-.open .sub { grid-column: 2; color: var(--muted); font-size: 14px; }
+.open .sub { grid-column: 2; color: var(--muted); font-size: 14px; overflow-wrap: anywhere; }
 .dot { width: 11px; height: 11px; border-radius: 50%; align-self: center; background: var(--accent); }
 .dot.busy { box-shadow: 0 0 0 4px var(--soft), 0 0 0 5px var(--accent); }
 .dot.stopped { background: none; border: 2px solid var(--warn); }
@@ -97,7 +97,7 @@ main { max-width: 1200px; margin: 0 auto; padding: 22px 20px 40px; }
 .client h3 { font-size: 17px; overflow-wrap: anywhere; }
 .client p { color: var(--muted); font-size: 14px; }
 .client .failed { color: var(--bad); }
-.client .count { font-size: 20px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.client .count { flex: none; font-size: 20px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .client.quiet h3 { color: var(--muted); }
 .client.quiet .meter span { background: var(--muted); }
 
