@@ -11,6 +11,7 @@ from typing import Any, Mapping
 from ..contracts import JobRequirements, WorkerSpec
 from ..execution import JobResult
 from ..serving import ServingJobBinding, WorkerServingAdvertisement
+from .client_name import is_client_name
 
 
 def utc_now() -> datetime:
@@ -113,8 +114,12 @@ class JobSubmission:
     available_at: datetime | None = None
     deadline_at: datetime | None = None
     serving: ServingJobBinding | None = None
+    # Self-declared and only counted: it is not part of what makes two submissions the same request.
+    client_name: str | None = field(default=None, compare=False)
 
     def __post_init__(self) -> None:
+        if self.client_name is not None and not is_client_name(self.client_name):
+            raise ValueError("client_name is malformed")
         capability = self.capability.strip()
         if not capability:
             raise ValueError("capability must not be blank")
@@ -213,6 +218,7 @@ class JobRecord:
     finished_at: datetime | None = None
     result: JobResult | None = None
     error: Mapping[str, Any] | None = None
+    client_name: str | None = None
 
     def __post_init__(self) -> None:
         if self.sequence < 1:

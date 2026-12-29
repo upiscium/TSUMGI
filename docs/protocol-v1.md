@@ -233,6 +233,9 @@ POST /v1/jobs/{job_id}/cancel
 These require Client authority only when `control.client_auth = "bearer"`.
 They are unauthenticated by TSUMGI when `client_auth = "none"`.
 
+`POST /v1/jobs` and every gateway submission accept an optional `X-TSUMGI-Client` header with the
+self-declared name of the calling service; see [Client names](control-plane.md#client-names).
+
 ### Worker registration/lifecycle
 
 ```text

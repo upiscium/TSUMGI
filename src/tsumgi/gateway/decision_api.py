@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 
 from ..control.auth import ClientAuthMode
+from ..control.client_name import client_name_from_request
 from ..control.models import JobStatus, JobSubmission, utc_now
 from ..control.repository import (
     ConflictError,
@@ -201,6 +202,7 @@ class DecisionGatewayService:
                     max_attempts=profile.max_attempts,
                     deadline_at=deadline_at,
                     serving=profile.binding,
+                    client_name=client_name_from_request(request),
                 ),
                 now=now,
             )

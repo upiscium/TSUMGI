@@ -19,6 +19,7 @@ from fastapi.responses import JSONResponse, Response
 from ..audio.disk_floor import SpoolDiskLow
 from ..audio.output_channel import AudioOutputChannel
 from ..control.auth import ClientAuthMode
+from ..control.client_name import client_name_from_request
 from ..control.models import JobStatus, JobSubmission, utc_now
 from ..control.repository import (
     ConflictError, DeadlineExceededError, NoCompatibleDeployment, NotFoundError,
@@ -306,6 +307,7 @@ class AudioSpeechService:
                     }, "response_format": "wav"},
                     deadline_at=deadline, max_attempts=1,
                     idempotency_key="audio-speech:" + secrets.token_hex(32),
+                    client_name=client_name_from_request(request),
                 )
                 watcher = asyncio.create_task(self._disconnect(request))
                 operation = asyncio.create_task(self._execute(submission, abort, stop))

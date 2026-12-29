@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from starlette.requests import ClientDisconnect
 
 from ..control.auth import ClientAuthMode
+from ..control.client_name import client_name_from_request
 from ..control.models import JobStatus, JobSubmission, utc_now
 from ..control.repository import (
     ConflictError,
@@ -526,6 +527,7 @@ class ChatGatewayService:
             deadline_at=deadline_at,
             serving=profile.binding,
             idempotency_key="chat-gateway:" + secrets.token_hex(32),
+            client_name=client_name_from_request(request),
         )
         # Check and reserve synchronously before spawning asyncio.to_thread.
         # An exhausted service must not queue unlimited waiting Tasks.
