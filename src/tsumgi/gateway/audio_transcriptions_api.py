@@ -21,6 +21,7 @@ from ..audio.disk_floor import SpoolDiskLow
 from ..audio.input_channel import AudioInputChannel
 from ..audio.pcm16 import validate_pcm16_wav
 from ..control.auth import ClientAuthMode
+from ..control.client_name import client_name_from_request
 from ..control.models import JobRecord, JobStatus, JobSubmission, utc_now
 from ..control.repository import (
     _submission_matches, ConflictError, DeadlineExceededError,
@@ -418,6 +419,7 @@ class AudioTranscriptionsService:
                     payload={"language": "ja", "response_format": "json"},
                     deadline_at=deadline, max_attempts=1,
                     idempotency_key="audio-transcriptions:" + secrets.token_hex(32),
+                    client_name=client_name_from_request(request),
                 )
                 watcher = asyncio.create_task(self._disconnect(request))
                 operation = asyncio.create_task(self._execute(validated, submission, abort, stop))

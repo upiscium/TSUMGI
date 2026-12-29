@@ -8,6 +8,7 @@ import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from typing import Any
 
 from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
@@ -18,6 +19,7 @@ from ..audio import AudioOutputChannel
 from ..audio.input_channel import AudioInputChannel
 
 from ..control.auth import ClientAuthMode
+from ..control.client_name import client_name_from_request
 from ..control.models import WorkerState
 from ..control.worker_auth import WorkerCredentials
 from ..control.audio_epoch import validate_fence_arguments, validate_fence_lookup
@@ -555,7 +557,10 @@ def create_app(
             try:
                 body = await _json_v1(request)
                 input_uri = body.pop("audio_input_uri")
-                submission = job_submission_from_dict(body)
+                submission = replace(
+                    job_submission_from_dict(body),
+                    client_name=client_name_from_request(request),
+                )
             except (KeyError, TypeError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail="invalid audio input submission") from exc
             record = await asyncio.to_thread(
@@ -584,7 +589,10 @@ def create_app(
     @app.post("/v1/jobs", status_code=201, dependencies=[Depends(require_client)])
     async def submit_job(request: Request) -> dict[str, Any]:
         try:
-            submission = job_submission_from_dict(await _json_v1(request))
+            submission = replace(
+                job_submission_from_dict(await _json_v1(request)),
+                client_name=client_name_from_request(request),
+            )
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if audio_input_channel is not None and (

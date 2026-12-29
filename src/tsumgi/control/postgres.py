@@ -601,6 +601,7 @@ class PostgresControlRepository:
                 "claimed_runtime_instance_epoch"
             ),
             updated_at=row["updated_at"],
+            client_name=row.get("client_name"),
         )
 
     def _lock_worker_ownership(
@@ -1568,11 +1569,13 @@ class PostgresControlRepository:
                 INSERT INTO jobs (
                     id, capability, payload, requirements, priority,
                     attempts, max_attempts, idempotency_key,
-                    created_at, available_at, deadline_at, serving, updated_at
+                    created_at, available_at, deadline_at, serving, updated_at,
+                    client_name
                 ) VALUES (
                     %s, %s, %s, %s, %s,
                     0, %s, %s,
-                    %s, %s, %s, %s, %s
+                    %s, %s, %s, %s, %s,
+                    %s
                 )
                 ON CONFLICT (idempotency_key) DO NOTHING
                 RETURNING *
@@ -1594,6 +1597,7 @@ class PostgresControlRepository:
                         else submission.serving.to_dict()
                     ),
                     timestamp,
+                    submission.client_name,
                 ),
             ).fetchone()
             if row is not None:

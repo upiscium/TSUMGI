@@ -1088,6 +1088,7 @@ class InMemoryControlRepository:
                 ),
                 serving=submission.serving,
                 updated_at=timestamp,
+                client_name=submission.client_name,
             )
             self._jobs[record.job_id] = record
             if submission.idempotency_key:

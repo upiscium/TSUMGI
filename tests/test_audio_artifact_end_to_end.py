@@ -65,7 +65,7 @@ async def test_full_input_to_output_artifact_path_real_postgres_and_disk(
 
         admitted = await client.post(
             "/v1/audio/inputs/jobs",
-            headers=client_auth,
+            headers={**client_auth, "x-tsumgi-client": "audio-e2e"},
             json={
                 "protocol_version": PROTOCOL_VERSION,
                 "extensions": [SERVING_EXTENSION],
@@ -79,6 +79,7 @@ async def test_full_input_to_output_artifact_path_real_postgres_and_disk(
         assert admitted.status_code == 201, admitted.text
         job_id = admitted.json()["job_id"]
         persisted = repo.get_job(job_id)
+        assert persisted.client_name == "audio-e2e"
         assert persisted.payload["audio_input"] == input_reference
         assert IN_WAV not in repr(persisted.payload).encode()
         assert OUT_WAV not in repr(persisted.payload).encode()

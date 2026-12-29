@@ -145,6 +145,35 @@ Job submission may include an idempotency key.
 
 Replaying an equivalent submission returns the existing job. Reusing the key for a different capability, payload, constraints, priority, retry policy, or explicit availability time is a conflict.
 
+## Client names
+
+A client may name itself in the `X-TSUMGI-Client` header (`[a-z0-9][a-z0-9._-]{0,63}`, for example
+`obsidian-automation`; use a `bench-` prefix for measurements). Control stores the name with the Job in
+`jobs.client_name`, for chat, embedding, decision, speech, transcription and generic Job submissions, so
+usage can be counted per service:
+
+```sql
+SELECT client_name, capability, serving ->> 'deployment_revision' AS deployment_revision,
+       count(*) AS jobs,
+       count(*) FILTER (WHERE status = 'succeeded') AS succeeded,
+       max(created_at) AS last_used
+FROM jobs
+WHERE created_at >= now() - interval '30 days'
+GROUP BY client_name, capability, deployment_revision
+ORDER BY jobs DESC;
+```
+
+- **The name is self-declared and not authenticated.** Do not use it for authorization, quota or scheduling.
+- A missing, malformed or repeated name does not fail the request: the Job is stored with `NULL`. (The audio
+  ingress refuses any repeated header, as before.)
+- A request refused before a Job exists (validation, overload, no compatible deployment) is not counted.
+- Replaying an idempotency key under another name returns the existing Job, which keeps its first name.
+- The name is not sent to Workers and is not part of a Job response or of any serving revision.
+
+Migration `010` adds the column. **Stop Control before applying it, then start the new Control.** A running
+Control keeps pooled connections whose prepared `SELECT * FROM jobs` statements PostgreSQL rejects after the
+column list changes. Rolling back to an older Control needs no schema step: it ignores the column.
+
 ## PostgreSQL schema
 
 The schema is versioned by ordered SQL migrations, beginning with:
