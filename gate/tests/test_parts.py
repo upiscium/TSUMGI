@@ -33,9 +33,10 @@ def test_a_wrong_setting_is_named(tmp_path, text, word):
 def test_the_example_loads(tmp_path):
     from pathlib import Path
     text = (Path(__file__).parents[1] / "examples/gate.toml").read_text()
-    (tmp_path / "c.toml").write_text(text.replace("PASTE_THE_HASH_HERE", HASH))
+    (tmp_path / "gpu-1.key").write_text("secret\n")
+    (tmp_path / "c.toml").write_text(text.replace("PASTE_THE_HASH_HERE", HASH).replace("/etc/tsumgi-gate", str(tmp_path)))
     config = load(tmp_path / "c.toml")
-    assert [m.kind for m in config.machines] == ["llama-swap", "openai"]
+    assert [(m.kind, m.token) for m in config.machines] == [("llama-swap", "secret"), ("openai", None)]
 
 
 def request(header=None, peer="10.0.0.9", forwarded=None):
@@ -138,6 +139,14 @@ def test_a_model_is_weighed_against_each_machine():
         check("https://example.com/o/r")
 
 
+def test_a_wrong_key_is_named_once_in_the_log(tmp_path, caplog):
+    app, _ = app_with(tmp_path, lambda r: httpx.Response(401))
+    fleet = app.state.fleet
+    asyncio.run(fleet.poll_all())
+    asyncio.run(fleet.poll_all())
+    assert [r.getMessage() for r in caplog.records if "does not answer" in r.getMessage()] == ["old does not answer: HTTP 401"]
+
+
 def test_without_a_password_there_is_no_page(tmp_path):
     app, _ = app_with(tmp_path, lambda r: httpx.Response(200))
     assert not any(route.path.startswith("/admin") for route in app.routes)
@@ -154,11 +163,12 @@ def test_the_page_counts_and_leaves_out_what_nobody_reported(tmp_path):
     add("kagari", "failed", 30, "timeout")
     add("bench-a", "failed", 10 * 86400, "timeout")
     add("bench-b", "succeeded", 60)
+    add("bench-b", "failed", 20, "bad_request")
     add(None, "succeeded", 20 * 86400)
     add("old", "succeeded", 40 * 86400)
     add("kagari", "refused", 5)
     page = build(fleet, now)
-    assert [(u.get("client"), u.get("kind"), sum(b["count"] for b in u["by"])) for u in page["usage"]["d30"]] == [("kagari", None, 2), (None, None, 1), (None, "bench", 2)]
+    assert [(u.get("client"), u.get("kind"), sum(b["count"] for b in u["by"])) for u in page["usage"]["d30"]] == [("kagari", None, 2), (None, None, 1), (None, "bench", 3)]
     assert [u.get("client") for u in page["usage"]["d7"]] == ["kagari", None]
     function = page["functions"][0]
     assert function["state"] == "stopped" and "since" not in function and function["last_used"]["client"] == "kagari"

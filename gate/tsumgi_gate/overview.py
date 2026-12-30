@@ -169,7 +169,8 @@ def build(fleet: Fleet, now: float) -> dict[str, Any]:
     shown = [_function(key, models, functions.labels[key], fleet) for key, models in functions.groups.items()]
     failed: dict[str, list[Any]] = {}
     for row in rows:
-        if row["h1"] and row["status"] == "failed":
+        # A measurement fails on purpose, and whoever runs it is already looking at the result.
+        if row["h1"] and row["status"] == "failed" and not (row["client"] or "").startswith(BENCH):
             failed.setdefault(functions.key(row["kind"], row["model"]), []).append(row)
     for entry in shown:
         real = [r for r in rows if functions.key(r["kind"], r["model"]) == entry["id"] and not (r["client"] or "").startswith(BENCH)]

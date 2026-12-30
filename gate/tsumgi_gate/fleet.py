@@ -60,6 +60,7 @@ class Model:
 class Machine:
     config: MachineConfig
     up: bool = False
+    trouble: str | None = None  # why it did not answer, as last written to the log
     since: float | None = None  # when it was last heard from; None: never
     models: dict[str, Model] = field(default_factory=dict)
     running: set[str] = field(default_factory=set)
@@ -167,13 +168,16 @@ class Fleet:
                 listed, metrics = answers[0].json(), answers[2].text
                 running = {r["model"] for r in answers[1].json()["running"]}
         except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            if machine.up:
-                LOG.warning("%s does not answer: %s", machine.name, type(exc).__name__)
+            # Said once, and also when it never answered: a wrong key looks like a dead machine on the page.
+            trouble = f"HTTP {exc.response.status_code}" if isinstance(exc, httpx.HTTPStatusError) else type(exc).__name__
+            if trouble != machine.trouble:
+                LOG.warning("%s does not answer: %s", machine.name, trouble)
+            machine.trouble = trouble
             machine.up, machine.running = False, set()
             return
         machine.models, machine.running = read_models(machine, listed), running
         machine.gpus, machine.memory = read_metrics(metrics)
-        machine.up, machine.since = True, time.time()
+        machine.up, machine.since, machine.trouble = True, time.time(), None
         self.store.remember(machine.name, {"models": listed, "gpus": {k: v["name"] for k, v in machine.gpus.items()}})
         await self._empty_lent(machine)
 

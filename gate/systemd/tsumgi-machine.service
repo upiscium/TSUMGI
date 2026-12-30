@@ -1,0 +1,26 @@
+[Unit]
+Description=llama-swap behind the TSUMGI gate
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=tsumgi-machine
+# LLAMA_SWAP_KEY=... and LISTEN=<address of this machine>:8080
+EnvironmentFile=/etc/tsumgi-machine/env
+Environment=HOME=/var/lib/tsumgi-machine
+ExecStart=/nix/var/nix/profiles/tsumgi-machine/bin/llama-swap -config /etc/tsumgi-machine/llama-swap.yaml -listen ${LISTEN}
+Restart=on-failure
+RestartSec=5s
+# An engine that runs out of memory must not take the others with it. Set MemoryMax= for the machine
+# in a drop-in: without it a leaking engine takes the memory of everything else.
+OOMPolicy=continue
+StateDirectory=tsumgi-machine
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

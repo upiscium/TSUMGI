@@ -2,6 +2,7 @@
 
 Skipped when llama-swap or ffmpeg is not installed; set LLAMA_SWAP to name the binary.
 """
+import contextlib
 import json
 import os
 import shutil
@@ -21,6 +22,8 @@ LLAMA_SWAP = os.environ.get("LLAMA_SWAP") or shutil.which("llama-swap")
 pytestmark = pytest.mark.skipif(not LLAMA_SWAP or not shutil.which("ffmpeg"), reason="needs llama-swap and ffmpeg")
 HERE = Path(__file__).parent
 ADMIN = ("me", "a long enough password")
+KEY = "only-the-gate-knows"
+SIGNED = {"authorization": f"Bearer {KEY}"}
 SMI = '''#!/usr/bin/env python3
 import sys, time
 fields = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--query-gpu=")), "").split(",")
@@ -62,7 +65,7 @@ class Stack:
         self.swap_port, self.gate_port = port(), port()
         both = {"kind": "chat", "gpus": [0, 1]}
         (folder / "swap.json").write_text(json.dumps({
-            "captureBuffer": 0, "startPort": port(), "healthCheckTimeout": 30,
+            "apiKeys": ["${env.LLAMA_SWAP_KEY}"], "captureBuffer": 0, "startPort": port(), "healthCheckTimeout": 30,
             "models": {
                 "coder": {"cmd": engine, "name": "コードを書く", "aliases": ["coder-old"], "metadata": {**both, "limits": {"input_tokens": 131072}}},
                 "broken": {"cmd": "false ${PORT}", "metadata": {"kind": "chat", "gpus": [2]}},
@@ -83,9 +86,11 @@ password_hash = "{hash_password(ADMIN[1])}"
 [[machines]]
 name = "gpu-1"
 url = "http://127.0.0.1:{self.swap_port}"
+token_file = "{folder}/gpu-1.key"
 ''')
+        (folder / "gpu-1.key").write_text(KEY + "\n")
         self.env = {**os.environ, "PATH": f"{folder / 'bin'}:{os.environ['PATH']}", "FAKE_LOG": str(self.log), "PYTHONPATH": str(HERE.parent),
-                    "NO_PROXY": "127.0.0.1"}
+                    "NO_PROXY": "127.0.0.1", "LLAMA_SWAP_KEY": KEY}
         self.swap = self.start_swap()
         self.gate = self.start([sys.executable, "-m", "tsumgi_gate", "serve", str(folder / "gate.toml")], "gate.log")
         self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.gate_port}", timeout=60, trust_env=False)
@@ -96,6 +101,14 @@ url = "http://127.0.0.1:{self.swap_port}"
 
     def start_swap(self):
         return self.start([LLAMA_SWAP, "-config", str(self.folder / "swap.json"), "-listen", f"127.0.0.1:{self.swap_port}"], "swap.log")
+
+    def machine(self, path, headers=SIGNED, **body):
+        """Straight to llama-swap, past the gate."""
+        return httpx.request("POST" if body else "GET", f"http://127.0.0.1:{self.swap_port}{path}", headers=headers,
+                             json=body or None, timeout=60, trust_env=False)
+
+    def loaded(self):
+        return [r["model"] for r in self.machine("/running").json()["running"]]
 
     def overview(self):
         response = self.http.get("/admin/api/overview", auth=ADMIN)
@@ -130,6 +143,16 @@ def stack(tmp_path_factory):
 def test_models_come_from_llama_swap(stack):
     ids = [m["id"] for m in stack.http.get("/v1/models").json()["data"]]
     assert ids == ["broken", "coder", "embed", "jvnv", "stt", "voicevox"]
+
+
+def test_a_machine_answers_only_the_gate(stack):
+    ask = {"model": "coder", "messages": [{"role": "user", "content": "hello"}]}
+    for headers in ({}, {"authorization": "Bearer guess"}):
+        assert stack.machine("/v1/chat/completions", headers, **ask).status_code == 401
+        assert stack.machine("/api/models/unload/coder", headers, x=1).status_code == 401
+        for path in ("/v1/models", "/running", "/metrics", "/logs", "/upstream/coder/health"):
+            assert stack.machine(path, headers).status_code == 401, path
+    assert stack.chat("hello").status_code == 200
 
 
 def test_long_json_and_tools_pass_through(stack):
@@ -215,11 +238,11 @@ def test_lending_waits_then_frees_then_comes_back(stack):
     assert result["r"].status_code == 200  # the running call was not cut
     until(lambda: stack.overview()["machines"][0]["gpus"][0]["lent"]["state"] == "free")
     assert stack.function("chat:coder")["state"] == "lent" and stack.function("chat:coder")["refused"] == 1
-    running = httpx.get(f"http://127.0.0.1:{stack.swap_port}/running", trust_env=False).json()["running"]
-    assert "coder" not in [r["model"] for r in running]
-    # Somebody loads it behind the gate's back: it is put out again.
-    httpx.get(f"http://127.0.0.1:{stack.swap_port}/upstream/coder/health", trust_env=False)
-    until(lambda: "coder" not in [r["model"] for r in httpx.get(f"http://127.0.0.1:{stack.swap_port}/running", trust_env=False).json()["running"]])
+    assert "coder" not in stack.loaded()
+    # Somebody with the key loads it behind the gate's back: it is put out again, on a slow machine even
+    # before it is up, and then this call ends in an error.
+    assert stack.machine("/upstream/coder/health").status_code != 401
+    until(lambda: "coder" not in stack.loaded())
     assert stack.http.post("/v1/embeddings", json={"model": "embed", "input": "a"}).status_code == 200  # another GPU still works
     stack.admin("return", machine="gpu-1", gpus=[0])
     assert stack.chat("hello").status_code == 200
@@ -249,3 +272,49 @@ def test_nothing_a_caller_wrote_is_kept(stack):
     for file in stack.folder.glob("usage.sqlite3*"):
         assert "zq81".encode() not in file.read_bytes()
     assert "zq81" not in (stack.folder / "gate.log").read_text() + (stack.folder / "swap.log").read_text()
+
+
+def test_the_examples_work_and_keep_what_voicevox_prints_out_of_the_log(tmp_path):
+    """The files in ``examples/`` as they are, except for addresses, paths of secrets and the password."""
+    (tmp_path / "bin").mkdir()
+    for name, text in (("nvidia-smi", SMI), ("voicevox-engine", f"""#!/bin/sh
+echo 'GET /audio_query?text=zq82'; echo 'zq82' >&2
+exec {sys.executable} {HERE / 'fake_engine.py'} "$4"
+"""), ("llama-server", f"""#!/bin/sh
+echo 'embed says hello'
+exec {sys.executable} {HERE / 'fake_engine.py'} "$2"
+""")):
+        (tmp_path / "bin" / name).write_text(text)
+        (tmp_path / "bin" / name).chmod(0o755)
+    examples, swap_port, gate_port = HERE.parent / "examples", port(), port()
+    (tmp_path / "key").write_text(KEY)
+    settings = (examples / "gate.toml").read_text()
+    for old, new in (("port = 9000", f"port = {gate_port}"), ("/var/lib/tsumgi-gate/", f"{tmp_path}/"), ("/etc/tsumgi-gate/gpu-1.key", str(tmp_path / "key")),
+                     ("http://gpu-1.example:8080", f"http://127.0.0.1:{swap_port}"), ("http://old.example:9000", f"http://127.0.0.1:{port()}"),
+                     ("PASTE_THE_HASH_HERE", hash_password(ADMIN[1]))):
+        assert old in settings, old
+        settings = settings.replace(old, new)
+    (tmp_path / "gate.toml").write_text(settings)
+    env = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "PYTHONPATH": str(HERE.parent), "NO_PROXY": "127.0.0.1", "LLAMA_SWAP_KEY": KEY}
+    log = (tmp_path / "log").open("w")
+    commands = ([LLAMA_SWAP, "-config", str(examples / "llama-swap.yaml"), "-listen", f"127.0.0.1:{swap_port}"],
+                [sys.executable, "-m", "tsumgi_gate", "serve", str(tmp_path / "gate.toml")])
+    running = [subprocess.Popen(c, env=env, stdout=log, stderr=subprocess.STDOUT) for c in commands]
+    try:
+        with httpx.Client(base_url=f"http://127.0.0.1:{gate_port}", timeout=60, trust_env=False) as http:
+            ids = until(lambda: [m["id"] for m in http.get("/v1/models").json()["data"]])
+            assert ids == ["coder", "embed", "jvnv-f1", "stt", "voicevox-zundamon"]  # nobody plays the old server
+            sound = http.post("/v1/audio/speech", json={"model": "voicevox-zundamon", "voice": "zundamon-normal", "input": "zq83"})
+            assert sound.status_code == 200 and b"zq83" in sound.content
+            assert http.post("/v1/embeddings", json={"model": "embed", "input": "a"}).status_code == 200
+        kept = b""
+        with contextlib.suppress(httpx.ReadTimeout), httpx.stream(  # what llama-swap keeps of it, then nothing until it prints more
+                "GET", f"http://127.0.0.1:{swap_port}/logs/stream/upstream", headers=SIGNED, timeout=2, trust_env=False) as stream:
+            for piece in stream.iter_raw():
+                kept += piece
+        assert b"embed says hello" in kept  # so this is where VOICEVOX's words would be
+        assert b"zq8" not in kept + (tmp_path / "log").read_bytes()
+    finally:
+        for process in running:
+            process.terminate()
+            process.wait(20)
