@@ -15,7 +15,7 @@ models:
     ttl: 600
     filters:
       stripParams: reasoning_effort        # callers send it; the old TSUMGI ignored it
-      setParams: { chat_template_kwargs: { enable_thinking: false } }
+      setParams: { chat_template_kwargs: { enable_thinking: true } }   # one choice for every caller
     metadata: { kind: chat, gpus: [0, 1], limits: { input_tokens: 131072, output_tokens: 8192 } }
   embed:
     cmd: llama-server --port ${PORT} --embedding -m /models/embed.gguf

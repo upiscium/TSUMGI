@@ -24,13 +24,14 @@ def main() -> int:
     args.add_argument("url")
     args.add_argument("model")
     args.add_argument("--tokens", type=int, default=60000, help="length of the long request, roughly")
+    args.add_argument("--answer-tokens", type=int, default=8192, help="a model that thinks first needs room for that too")
     args.add_argument("--seconds", type=float, default=900)
     args = args.parse_args()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     failed = 0
 
     def ask(messages, **more):
-        body = {"model": args.model, "messages": messages, "max_tokens": 300, "temperature": 0, **more}
+        body = {"model": args.model, "messages": messages, "max_tokens": args.answer_tokens, "temperature": 0, **more}
         request = urllib.request.Request(f"{args.url}/v1/chat/completions", json.dumps(body).encode(),
                                          {"content-type": "application/json", "x-tsumgi-client": "bench-check-real"})
         return opener.open(request, timeout=args.seconds)
@@ -106,7 +107,8 @@ def main() -> int:
 
     def as_json():
         message, _ = answer(user('{"color": "..."} の形のJSONで、空の色を答えてください。'), response_format={"type": "json_object"})
-        return isinstance(json.loads(message.get("content") or ""), dict), repr((message.get("content") or "")[:60])
+        content = message.get("content") or ""
+        return bool(json.loads(content).get("color")), repr(content[:60])  # {"color": ""} has the form and says nothing
 
     report("短い依頼（降りていれば、載せる時間を含む）", short)
     report("少しずつ届く", stream)
