@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TSUMGI</title>
+  <link rel="stylesheet" href="/admin/app.css">
+</head>
+<body class="console">
+  <header class="bar">
+    <h1>TSUMGI</h1>
+    <nav class="views" aria-label="画面">
+      <a href="#now" id="tab-now">状態</a>
+      <a href="#usage" id="tab-usage">利用</a>
+      <a href="#model" id="tab-model">モデルを調べる</a>
+    </nav>
+    <p id="updated"></p>
+  </header>
+
+  <main>
+    <section id="view-now" aria-labelledby="tab-now">
+      <div id="now" class="empty">読み込んでいます…</div>
+    </section>
+
+    <section id="view-usage" aria-labelledby="tab-usage" hidden>
+      <div id="usage-head"></div>
+      <div class="choices">
+        <button type="button" id="days-7" aria-pressed="true">7日間</button>
+        <button type="button" id="days-30" aria-pressed="false">30日間</button>
+        <label id="bench-box" hidden><input type="checkbox" id="bench"> 計測を含める</label>
+      </div>
+      <div id="usage"></div>
+    </section>
+
+    <section id="view-model" aria-labelledby="tab-model" hidden>
+      <div class="lead">
+        <h2>どの機械に載るか調べる</h2>
+      </div>
+      <form id="check-form">
+        <label for="hf-url">Hugging FaceのURL、または owner/repo</label>
+        <div class="row">
+          <input id="hf-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" required>
+          <button type="submit" id="check-button">調べる</button>
+        </div>
+      </form>
+      <p id="check-error" class="alert bad" role="alert" hidden></p>
+      <div id="check-result"></div>
+    </section>
+  </main>
+  <p id="toast" role="status" hidden></p>
+  <script src="/admin/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tsumgi-gate"
+version = "0.1.0"
+description = "One address, one usage record and one status page in front of llama-swap machines"
+license = { text = "BSD-3-Clause" }
+requires-python = ">=3.12"
+dependencies = [
+  "httpx>=0.28,<1",
+  "python-multipart>=0.0.20",
+  "starlette>=0.46,<2",
+  "uvicorn>=0.35,<1",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=8.3"]
+
+[project.scripts]
+tsumgi-gate = "tsumgi_gate.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["tsumgi_gate"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

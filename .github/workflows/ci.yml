@@ -39,6 +39,23 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+  gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: cachix/install-nix-action@v31
+      - name: Install
+        run: python -m pip install -e 'gate[test]'
+      - name: Test against the real llama-swap
+        working-directory: gate
+        # Without these two programs the end-to-end tests would be skipped, not failed.
+        run: >-
+          nix shell --inputs-from .. nixpkgs#llama-swap nixpkgs#ffmpeg-headless
+          --command python -m pytest -q
+
   nix:
     runs-on: ubuntu-latest
     steps:

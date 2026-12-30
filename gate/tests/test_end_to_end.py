@@ -1,0 +1,251 @@
+"""The gate in front of the real llama-swap, with stand-ins for the models.
+
+Skipped when llama-swap or ffmpeg is not installed; set LLAMA_SWAP to name the binary.
+"""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from tsumgi_gate.auth import hash_password
+
+LLAMA_SWAP = os.environ.get("LLAMA_SWAP") or shutil.which("llama-swap")
+pytestmark = pytest.mark.skipif(not LLAMA_SWAP or not shutil.which("ffmpeg"), reason="needs llama-swap and ffmpeg")
+HERE = Path(__file__).parent
+ADMIN = ("me", "a long enough password")
+SMI = '''#!/usr/bin/env python3
+import sys, time
+fields = next((a.split("=", 1)[1] for a in sys.argv if a.startswith("--query-gpu=")), "").split(",")
+def show():
+    for i in range(3):
+        v = {"index": i, "name": "NVIDIA GeForce GTX 1080 Ti", "uuid": f"GPU-{i}", "pci.bus_id": f"00000000:0{i+1}:00.0", "temperature.gpu": 41,
+             "utilization.gpu": 0, "memory.used": 1024 * i, "memory.total": 11264}
+        print(", ".join(str(v.get(f, "[N/A]")) for f in fields), flush=True)
+show()
+while "--loop" in sys.argv: time.sleep(1); show()
+'''
+
+
+def port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def until(check, seconds=20.0):
+    end = time.time() + seconds
+    while time.time() < end:
+        try:
+            if value := check():
+                return value
+        except httpx.HTTPError:
+            pass
+        time.sleep(0.1)
+    raise AssertionError("it did not happen in time")
+
+
+class Stack:
+    def __init__(self, folder: Path) -> None:
+        self.folder, self.log = folder, folder / "engine.log"
+        (folder / "bin").mkdir()
+        (folder / "bin/nvidia-smi").write_text(SMI)
+        (folder / "bin/nvidia-smi").chmod(0o755)
+        engine = f"{sys.executable} {HERE / 'fake_engine.py'} ${{PORT}}"
+        self.swap_port, self.gate_port = port(), port()
+        both = {"kind": "chat", "gpus": [0, 1]}
+        (folder / "swap.json").write_text(json.dumps({
+            "captureBuffer": 0, "startPort": port(), "healthCheckTimeout": 30,
+            "models": {
+                "coder": {"cmd": engine, "name": "コードを書く", "aliases": ["coder-old"], "metadata": {**both, "limits": {"input_tokens": 131072}}},
+                "broken": {"cmd": "false ${PORT}", "metadata": {"kind": "chat", "gpus": [2]}},
+                "embed": {"cmd": engine, "ttl": 2, "metadata": {"kind": "embedding", "gpus": [2], "prefix": {"query": "query: "}}},
+                "voicevox": {"cmd": engine, "metadata": {"kind": "speech", "engine": "voicevox", "voices": {"zunda": {"style": 3, "credit": "VOICEVOX:ずんだもん"}}}},
+                "jvnv": {"cmd": engine, "metadata": {"kind": "speech", "voices": {"f1": {}}}},
+                "stt": {"cmd": engine, "metadata": {"kind": "transcription", "gpus": [2]}},
+            },
+            "groups": {"all": {"swap": False, "exclusive": False, "members": ["coder", "broken", "embed", "voicevox", "jvnv", "stt"]}},
+        }))
+        (folder / "gate.toml").write_text(f'''
+port = {self.gate_port}
+database = "{folder}/usage.sqlite3"
+poll_seconds = 0.5
+[admin]
+user = "{ADMIN[0]}"
+password_hash = "{hash_password(ADMIN[1])}"
+[[machines]]
+name = "gpu-1"
+url = "http://127.0.0.1:{self.swap_port}"
+''')
+        self.env = {**os.environ, "PATH": f"{folder / 'bin'}:{os.environ['PATH']}", "FAKE_LOG": str(self.log), "PYTHONPATH": str(HERE.parent),
+                    "NO_PROXY": "127.0.0.1"}
+        self.swap = self.start_swap()
+        self.gate = self.start([sys.executable, "-m", "tsumgi_gate", "serve", str(folder / "gate.toml")], "gate.log")
+        self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.gate_port}", timeout=60, trust_env=False)
+        until(lambda: self.function("chat:coder")["state"] == "ready")
+
+    def start(self, command, log):
+        return subprocess.Popen(command, env=self.env, stdout=open(self.folder / log, "a"), stderr=subprocess.STDOUT)
+
+    def start_swap(self):
+        return self.start([LLAMA_SWAP, "-config", str(self.folder / "swap.json"), "-listen", f"127.0.0.1:{self.swap_port}"], "swap.log")
+
+    def overview(self):
+        response = self.http.get("/admin/api/overview", auth=ADMIN)
+        assert response.status_code == 200
+        return response.json()
+
+    def function(self, name):
+        return next((f for f in self.overview()["functions"] if f["id"] == name), {"state": None})
+
+    def admin(self, action, **body):
+        response = self.http.post(f"/admin/api/{action}", json=body, auth=ADMIN)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    def chat(self, text, client=None, **more):
+        return self.http.post("/v1/chat/completions", json={"model": "coder", "messages": [{"role": "user", "content": text}], **more},
+                              headers={"x-tsumgi-client": client} if client else {})
+
+    def stop(self):
+        for process in (self.gate, self.swap):
+            process.terminate()
+            process.wait(20)
+
+
+@pytest.fixture(scope="module")
+def stack(tmp_path_factory):
+    stack = Stack(tmp_path_factory.mktemp("stack"))
+    yield stack
+    stack.stop()
+
+
+def test_models_come_from_llama_swap(stack):
+    ids = [m["id"] for m in stack.http.get("/v1/models").json()["data"]]
+    assert ids == ["broken", "coder", "embed", "jvnv", "stt", "voicevox"]
+
+
+def test_long_json_and_tools_pass_through(stack):
+    long = stack.chat("あ" * 400_000, client="long-reader", response_format={"type": "json_object"})
+    assert long.status_code == 200
+    assert long.json()["choices"][0]["message"]["content"] == "400000 characters, format={'type': 'json_object'}"
+    tool = {"type": "function", "function": {"name": "remove", "parameters": {"type": "object", "properties": {"force": {"type": "boolean"}}}}}
+    answer = stack.chat("use it", tools=[tool], model="coder-old").json()["choices"][0]["message"]
+    assert json.loads(answer["tool_calls"][0]["function"]["arguments"]) == {"force": True}
+
+
+def test_a_stream_arrives_piece_by_piece(stack):
+    times = []
+    with stack.http.stream("POST", "/v1/chat/completions", json={"model": "coder", "stream": True, "messages": [{"role": "user", "content": "slow 2"}]}) as r:
+        assert r.headers["content-type"].startswith("text/event-stream")
+        lines = [line for line in r.iter_lines() if line and not times.append(time.time())]
+    assert lines[-1] == "data: [DONE]" and len(lines) == 6
+    assert times[-1] - times[0] > 1.2
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_hanging_up_stops_the_engine_and_is_recorded(stack, stream):
+    body = {"model": "coder", "stream": stream, "messages": [{"role": "user", "content": "slow 20"}]}
+    name = f"gives-up-{stream}".lower()
+    with pytest.raises(httpx.ReadTimeout):
+        with stack.http.stream("POST", "/v1/chat/completions", json=body, headers={"x-tsumgi-client": name}, timeout=1) as r:
+            r.read()
+    assert until(lambda: [u for u in stack.overview()["usage"]["d7"] if u.get("client") == name and u["by"][0].get("cancelled") == 1], 5)
+    if stream:
+        until(lambda: "caller gone" in stack.log.read_text())
+    until(lambda: "running" not in stack.function("chat:coder"))
+
+
+def test_failures_reach_the_caller_and_the_page(stack):
+    assert stack.chat("fail", client="unlucky").status_code == 500
+    assert stack.http.post("/v1/chat/completions", json={"model": "broken", "messages": []}).status_code >= 500
+    cut = stack.chat("break", client="cut-off", stream=True).text
+    assert "[DONE]" not in cut and '"code": "cut_off"' in cut
+    usage = {u.get("client"): u for u in stack.overview()["usage"]["d7"]}
+    assert usage["unlucky"]["last_error"] == "モデルが失敗を返した"
+    assert usage["cut-off"]["last_error"] == "答えが途中で切れた"
+    assert any(a["kind"] == "failures" and a["label"] == "コードを書く" for a in stack.overview()["alerts"])
+    unknown = stack.http.post("/v1/chat/completions", json={"model": "nope", "messages": []})
+    assert unknown.status_code == 404 and "coder" in unknown.json()["error"]["message"]
+
+
+def test_embeddings_and_the_prefix(stack):
+    ask = lambda **body: stack.http.post("/v1/embeddings", json={"model": "embed", **body}).json()["seen"]
+    assert ask(input=["a", "b"], x_tsumgi_input_type="query") == ["query: a", "query: b"]
+    assert ask(input="a") == "a"
+    until(lambda: stack.function("embedding")["loaded"])
+    until(lambda: not stack.function("embedding")["loaded"])  # ttl
+
+
+def test_speech_both_ways(stack, tmp_path):
+    sound = stack.http.post("/v1/audio/speech", json={"model": "voicevox", "voice": "zunda", "input": "こんにちは & さようなら", "response_format": "wav"})
+    assert sound.headers["content-type"] == "audio/wav" and b"speaker=3" in sound.content and b"%26" in sound.content
+    assert sound.headers["x-tsumgi-credit"].startswith("VOICEVOX:")
+    assert stack.http.post("/v1/audio/speech", json={"model": "jvnv", "voice": "f1", "input": "x"}).content == b"RIFFsbv2x"
+    wrong = stack.http.post("/v1/audio/speech", json={"model": "voicevox", "voice": "no", "input": "x"})
+    assert wrong.status_code == 400 and "zunda" in wrong.json()["error"]["message"]
+    assert [v["alias"] for v in stack.http.get("/v1/audio/voices?model=voicevox").json()["data"]] == ["zunda"]
+    for name in ("a.mp3", "a.m4a", "a.webm", "a.ogg", "a.flac", "a.wav"):
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=1:sample_rate=44100", "-ac", "2", tmp_path / name], check=True)
+        heard = stack.http.post("/v1/audio/transcriptions", data={"model": "stt"}, files={"file": (tmp_path / name).open("rb")})
+        assert heard.json() == {"text": "channels=1 rate=16000"}, name
+    for bad in (b"not sound", b"#EXTM3U\n#EXTINF:1,\nfile:///etc/passwd\n", b"ffconcat version 1.0\nfile /etc/hostname\n"):
+        assert stack.http.post("/v1/audio/transcriptions", data={"model": "stt"}, files={"file": bad}).status_code == 400
+
+
+def test_lending_waits_then_frees_then_comes_back(stack):
+    stack.chat("warm")
+    result = {}
+    slow = threading.Thread(target=lambda: result.update(r=stack.chat("slow 3", client="patient")))
+    slow.start()
+    until(lambda: stack.function("chat:coder")["state"] == "busy")
+    page = stack.admin("lend", machine="gpu-1", gpus=[0])
+    gpu = page["machines"][0]["gpus"][0]
+    assert gpu["lent"]["state"] == "leaving" and gpu["lent"]["waiting"] == 1
+    refused = stack.chat("hello", client="late")
+    assert refused.status_code == 503 and refused.json()["error"]["code"] == "gpu_lent" and refused.headers["retry-after"]
+    slow.join()
+    assert result["r"].status_code == 200  # the running call was not cut
+    until(lambda: stack.overview()["machines"][0]["gpus"][0]["lent"]["state"] == "free")
+    assert stack.function("chat:coder")["state"] == "lent" and stack.function("chat:coder")["refused"] == 1
+    running = httpx.get(f"http://127.0.0.1:{stack.swap_port}/running", trust_env=False).json()["running"]
+    assert "coder" not in [r["model"] for r in running]
+    # Somebody loads it behind the gate's back: it is put out again.
+    httpx.get(f"http://127.0.0.1:{stack.swap_port}/upstream/coder/health", trust_env=False)
+    until(lambda: "coder" not in [r["model"] for r in httpx.get(f"http://127.0.0.1:{stack.swap_port}/running", trust_env=False).json()["running"]])
+    assert stack.http.post("/v1/embeddings", json={"model": "embed", "input": "a"}).status_code == 200  # another GPU still works
+    stack.admin("return", machine="gpu-1", gpus=[0])
+    assert stack.chat("hello").status_code == 200
+
+
+def test_a_lost_machine_shows_and_recovers_and_a_restart_forgets_nothing(stack):
+    stack.admin("lend", machine="gpu-1", gpus=[2])
+    stack.swap.terminate()
+    stack.swap.wait(20)
+    lost = until(lambda: (f := stack.function("chat:coder"))["state"] == "stopped" and f)
+    assert lost["since"] and "gpu-1" in lost["reason"]
+    assert stack.chat("hello").status_code == 503
+    stack.gate.terminate()
+    stack.gate.wait(20)
+    stack.gate = stack.start([sys.executable, "-m", "tsumgi_gate", "serve", str(stack.folder / "gate.toml")], "gate.log")
+    until(lambda: stack.function("chat:coder")["state"] == "stopped")  # still known, though the machine never answered
+    assert stack.function("embedding")["state"] == "lent"
+    stack.swap = stack.start_swap()
+    until(lambda: stack.function("chat:coder")["state"] == "ready")
+    assert stack.chat("hello").status_code == 200
+    stack.admin("return", machine="gpu-1", gpus=[2])
+
+
+def test_nothing_a_caller_wrote_is_kept(stack):
+    secret = "ひみつの本文 zq81"
+    stack.chat(secret, client="private")
+    for file in stack.folder.glob("usage.sqlite3*"):
+        assert "zq81".encode() not in file.read_bytes()
+    assert "zq81" not in (stack.folder / "gate.log").read_text() + (stack.folder / "swap.log").read_text()
