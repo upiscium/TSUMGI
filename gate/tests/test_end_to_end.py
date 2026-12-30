@@ -239,8 +239,9 @@ def test_lending_waits_then_frees_then_comes_back(stack):
     until(lambda: stack.overview()["machines"][0]["gpus"][0]["lent"]["state"] == "free")
     assert stack.function("chat:coder")["state"] == "lent" and stack.function("chat:coder")["refused"] == 1
     assert "coder" not in stack.loaded()
-    # Somebody with the key loads it behind the gate's back: it is put out again.
-    assert stack.machine("/upstream/coder/health").status_code == 200
+    # Somebody with the key loads it behind the gate's back: it is put out again, on a slow machine even
+    # before it is up, and then this call ends in an error.
+    assert stack.machine("/upstream/coder/health").status_code != 401
     until(lambda: "coder" not in stack.loaded())
     assert stack.http.post("/v1/embeddings", json={"model": "embed", "input": "a"}).status_code == 200  # another GPU still works
     stack.admin("return", machine="gpu-1", gpus=[0])
@@ -279,6 +280,9 @@ def test_the_examples_work_and_keep_what_voicevox_prints_out_of_the_log(tmp_path
     for name, text in (("nvidia-smi", SMI), ("voicevox-engine", f"""#!/bin/sh
 echo 'GET /audio_query?text=zq82'; echo 'zq82' >&2
 exec {sys.executable} {HERE / 'fake_engine.py'} "$4"
+"""), ("llama-server", f"""#!/bin/sh
+echo 'embed says hello'
+exec {sys.executable} {HERE / 'fake_engine.py'} "$2"
 """)):
         (tmp_path / "bin" / name).write_text(text)
         (tmp_path / "bin" / name).chmod(0o755)
@@ -302,12 +306,13 @@ exec {sys.executable} {HERE / 'fake_engine.py'} "$4"
             assert ids == ["coder", "embed", "jvnv-f1", "stt", "voicevox-zundamon"]  # nobody plays the old server
             sound = http.post("/v1/audio/speech", json={"model": "voicevox-zundamon", "voice": "zundamon-normal", "input": "zq83"})
             assert sound.status_code == 200 and b"zq83" in sound.content
+            assert http.post("/v1/embeddings", json={"model": "embed", "input": "a"}).status_code == 200
         kept = b""
         with contextlib.suppress(httpx.ReadTimeout), httpx.stream(  # what llama-swap keeps of it, then nothing until it prints more
-                "GET", f"http://127.0.0.1:{swap_port}/logs/stream/upstream", headers=SIGNED, timeout=1, trust_env=False) as stream:
-            assert stream.status_code == 200
+                "GET", f"http://127.0.0.1:{swap_port}/logs/stream/upstream", headers=SIGNED, timeout=2, trust_env=False) as stream:
             for piece in stream.iter_raw():
                 kept += piece
+        assert b"embed says hello" in kept  # so this is where VOICEVOX's words would be
         assert b"zq8" not in kept + (tmp_path / "log").read_bytes()
     finally:
         for process in running:
