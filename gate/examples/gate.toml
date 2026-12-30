@@ -1,0 +1,20 @@
+# The gate's settings. Models are not listed here: each machine's llama-swap config knows them.
+host = "127.0.0.1"                       # a reverse proxy in front adds https
+port = 9000
+database = "/var/lib/tsumgi-gate/usage.sqlite3"
+# client_token_file = "/run/secrets/tsumgi-client"   # services must then send it as a bearer token
+
+[admin]                                  # leave this section out and there is no page at all
+user = "me"
+password_hash = "PASTE_THE_HASH_HERE"    # tsumgi-gate hash-password
+# trusted_proxies = ["127.0.0.1"]        # who may say where a request really came from
+
+[[machines]]
+name = "gpu-1"
+url = "http://gpu-1.example:8080"
+
+[[machines]]                             # only during a move: another OpenAI-shaped server
+name = "old"
+url = "http://old.example:9000"
+kind = "openai"
+models = [{ id = "chat-27b", kind = "chat", name = "文章を作る", limits = { input_tokens = 122880 } }]
