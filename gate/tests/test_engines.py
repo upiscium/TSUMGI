@@ -100,6 +100,7 @@ def test_style_bert(monkeypatch, tmp_path, capfd):
         serve.load_style_bert(args)  # no weights
     (tmp_path / "voice.safetensors").touch()
     server, http = run(serve.load_style_bert, args)
+    assert False in torch.nn.ConvTranspose1d().forward("sound")[2]  # loading the voice turns the upsampling fix on
     sound = http.post("/v1/audio/speech", json={"input": "こんにちは", "voice": "f1"})
     assert sound.headers["content-type"] == "audio/wav" and sound.content[:4] == b"RIFF" and len(sound.content) == 244
     assert int.from_bytes(sound.content[24:28], "little") == 44100
