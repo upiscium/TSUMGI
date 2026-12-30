@@ -9,6 +9,9 @@ A model describes itself in the ``metadata`` of its llama-swap entry::
 
 Lending a GPU: refuse new calls to every model that needs it, wait until the running ones end, then
 unload those models. The refusal lives here, so it also holds while llama-swap restarts.
+
+Holding a model: the same refusal, asked for by the machine itself while it tries or changes the file
+behind that model. It ends by itself when the machine stops repeating it.
 """
 
 from __future__ import annotations
@@ -32,6 +35,7 @@ LOG = logging.getLogger(__name__)
 _METRIC = re.compile(r'^llamaswap_(\w+?)(?:\{(.*)\})? ([0-9.eE+-]+)$')
 _LABEL = re.compile(r'(\w+)="((?:[^"\\]|\\.)*)"')
 _MB = 1024 * 1024
+HOLD_SECONDS = 30.0
 
 
 class Refused(Exception):
@@ -140,6 +144,7 @@ class Fleet:
         self.calls: dict[int, Call] = {}
         self._ids = itertools.count(1)
         self.lent = store.lent()
+        self._held: dict[tuple[str, str], float] = {}  # until when, on the monotonic clock
         for machine in self.machines.values():
             if remembered := store.recall(machine.name):
                 machine.since, facts = remembered
@@ -208,7 +213,10 @@ class Fleet:
             offered = "、".join(sorted({m.id for m in self.models() if m.kind == kind})) or "なし"
             what = f"{name} はこの呼び方では使えません" if same else f"{name} というモデルはありません"
             raise Refused(400 if same else 404, "model_not_found", f"{what}。使えるモデル: {offered}")
-        free = [m for m in found if not self.lent_since(m)]
+        free = [m for m in found if not self.lent_since(m) and not self.held(m)]
+        if not free and any(self.held(m) for m in found):
+            self.store.end(self.store.begin(client, kind, found[0].id, found[0].machine.name), "refused", "held")
+            raise Refused(503, "model_held", f"{found[0].id} は、いまモデルを入れ替えています。数分後にもう一度呼んでください")
         if not free:
             self.store.end(self.store.begin(client, kind, found[0].id, found[0].machine.name), "refused", "lent")
             raise Refused(503, "gpu_lent", f"{found[0].id} のGPUは、いま別の用途に貸しています")
@@ -230,6 +238,27 @@ class Fleet:
     def active(self, model: Model) -> int:
         return sum(c.model.id == model.id and c.model.machine is model.machine for c in self.calls.values())
 
+    # ---- holding ----
+
+    def held(self, model: Model) -> bool:
+        return self._held.get((model.machine.name, model.id), 0.0) > time.monotonic()
+
+    def hold(self, machine: Machine, model_id: Any) -> int:
+        """Refuse new calls to this model for half a minute; repeat to go on. Returns how many are still running."""
+        model = self.own(machine, model_id)
+        if self.lent_since(model):
+            raise Refused(409, "gpu_lent", f"{model.id} のGPUは、いま別の用途に貸しています")
+        self._held[machine.name, model.id] = time.monotonic() + HOLD_SECONDS
+        return self.active(model)
+
+    def release(self, machine: Machine, model_id: Any) -> None:
+        self._held.pop((machine.name, self.own(machine, model_id).id), None)
+
+    def own(self, machine: Machine, model_id: Any) -> Model:
+        if not isinstance(model_id, str) or model_id not in machine.models:
+            raise Refused(404, "model_not_found", f"{machine.name} に {model_id} というモデルはありません")
+        return machine.models[model_id]
+
     # ---- lending ----
 
     def lent_since(self, model: Model) -> float | None:
@@ -239,6 +268,8 @@ class Fleet:
 
     async def lend(self, machine_name: Any, gpus: Any) -> None:
         machine, gpus = self._gpus(machine_name, gpus)
+        if any(self.held(m) for m in machine.models.values() if set(m.gpus) & set(gpus)):
+            raise Refused(409, "model_held", "このGPUのモデルを入れ替えています。終わってから貸してください")
         self.store.lend(machine.name, gpus)
         self.lent = self.store.lent()
         await self._empty_lent(machine)

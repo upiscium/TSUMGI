@@ -1,0 +1,16 @@
+# For tsumgi-model, on the GPU machine: the model behind one chat name of this machine's llama-swap.
+folder = "/var/lib/tsumgi-machine/models"   # each downloaded model gets a folder here; also state.json
+gate = "http://gate.example:9000"           # asked to refuse new calls while models are changed
+model = "chat-27b"                          # the name callers use, as in llama-swap.yaml
+candidate = "chat-27b-candidate"            # the entry for trying, as in llama-swap.yaml
+server = "/opt/llama.cpp/bin/llama-server"
+gpus = [0, 1]
+context = 196608                            # promised to callers: a model that cannot keep it is not taken
+
+[engine]                                    # for new models; `put --set KEY=VALUE` differs for one of them
+cache_type = "q8_0"
+flash_attention = "on"
+reasoning = "off"
+gpu_layers = 99
+parallel = 1
+tensor_split = "1,1"
