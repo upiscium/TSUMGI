@@ -1,4 +1,5 @@
 """engines/serve.py with stand-ins for the two libraries: what the gate sends must reach them unchanged."""
+import contextlib
 import importlib.util
 import json
 import sys
@@ -45,6 +46,29 @@ def test_whisper(monkeypatch):
     server.shutdown()
 
 
+def torch_parts(state):
+    """The two parts of torch that the upsampling fix touches; `state` tells whether oneDNN is off right now."""
+    @contextlib.contextmanager
+    def flags(enabled):
+        state.append(enabled)
+        yield
+        state.pop()
+
+    class ConvTranspose1d:
+        def forward(self, sound, output_size=None):
+            return sound, output_size, list(state)
+    return {"nn": types.SimpleNamespace(ConvTranspose1d=ConvTranspose1d),
+            "backends": types.SimpleNamespace(mkldnn=types.SimpleNamespace(flags=flags))}
+
+
+def test_upsampling_runs_without_onednn():
+    state = []
+    torch = types.SimpleNamespace(**torch_parts(state))
+    serve.upsample_without_onednn(torch)
+    assert torch.nn.ConvTranspose1d().forward("sound", output_size=3) == ("sound", 3, [False])
+    assert state == []  # only while the layer runs: the other layers need oneDNN to be fast
+
+
 def test_style_bert(monkeypatch, tmp_path, capfd):
     class Samples:
         def astype(self, _):
@@ -64,7 +88,7 @@ def test_style_bert(monkeypatch, tmp_path, capfd):
 
     package = "style_bert_vits2"
     japanese = types.SimpleNamespace(JP="JP")
-    torch = types.SimpleNamespace(set_num_threads=lambda _: None, inference_mode=__import__("contextlib").nullcontext)
+    torch = types.SimpleNamespace(set_num_threads=lambda _: None, inference_mode=contextlib.nullcontext, **torch_parts([]))
     ignore = lambda *_, **__: None
     for name, module in {"torch": torch, "loguru": types.SimpleNamespace(logger=types.SimpleNamespace(remove=ignore)), package: types.ModuleType(package),
                          f"{package}.constants": types.SimpleNamespace(Languages=japanese), f"{package}.tts_model": types.SimpleNamespace(TTSModel=TTSModel),

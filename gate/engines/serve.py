@@ -55,6 +55,17 @@ def load_whisper(args):
     return "/v1/audio/transcriptions", answer
 
 
+def upsample_without_onednn(torch) -> None:
+    """Style-Bert's upsampling layers stop for about 9 seconds at every length of sound that the process has not
+    made before, when oneDNN runs them. PyTorch's own code makes the same sound with no such stop."""
+    slow = torch.nn.ConvTranspose1d.forward
+
+    def forward(self, *args, **options):
+        with torch.backends.mkldnn.flags(enabled=False):
+            return slow(self, *args, **options)
+    torch.nn.ConvTranspose1d.forward = forward
+
+
 def load_style_bert(args):
     # A missing Open JTalk dictionary would start its own downloader, so its place is always given.
     if not (Path(args.dictionary) / "sys.dic").is_file():
@@ -67,6 +78,7 @@ def load_style_bert(args):
     from style_bert_vits2.tts_model import TTSModel
     logger.remove()  # the library logs the text it reads
     torch.set_num_threads(args.threads)
+    upsample_without_onednn(torch)
     bert_models.load_tokenizer(Languages.JP, args.bert)
     bert_models.load_model(Languages.JP, args.bert, device_map=args.device)
     folder = Path(args.model_dir)
