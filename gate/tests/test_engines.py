@@ -38,7 +38,8 @@ def test_whisper(monkeypatch):
     assert ask().json() == {"text": "こんにちは"}
     assert seen["sound"] == sound and seen["options"]["language"] == "ja" and seen["load"][1]["local_files_only"]
     assert ask(language="en", response_format="text").text == "こんにちは" and seen["options"]["language"] == "en"
-    assert ask(response_format="srt").status_code == 400
+    refused = ask(response_format="srt")
+    assert refused.status_code == 400 and refused.headers["connection"] == "close"  # it closes, so it says so
     assert http.post("/v1/audio/transcriptions", data={"model": "stt"}, files={"other": b"x"}).status_code == 400
     assert http.get("/health").text == "ok"
     server.shutdown()

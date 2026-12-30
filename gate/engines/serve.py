@@ -95,16 +95,17 @@ def make_server(port: int, path: str, answer) -> ThreadingHTTPServer:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
-        def reply(self, status, kind, body):
+        def reply(self, status, kind, body, close=False):
             self.send_response(status)
+            if close:  # said aloud, or the caller sends its next request into a closed connection
+                self.send_header("connection", "close")
             self.send_header("content-type", kind)
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
         def fail(self, status, message):
-            self.close_connection = True
-            self.reply(status, "application/json", json.dumps({"error": {"message": message}}).encode())
+            self.reply(status, "application/json", json.dumps({"error": {"message": message}}).encode(), close=True)
 
         def do_GET(self):
             self.reply(200, "text/plain", b"ok") if self.path == "/health" else self.fail(404, "not found")
