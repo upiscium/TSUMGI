@@ -27,21 +27,19 @@
       <div class="choices">
         <button type="button" id="days-7" aria-pressed="true">7日間</button>
         <button type="button" id="days-30" aria-pressed="false">30日間</button>
-        <label id="bench-box" hidden><input type="checkbox" id="bench"> 計測も数える</label>
+        <label id="bench-box" hidden><input type="checkbox" id="bench"> 計測を含める</label>
       </div>
       <div id="usage"></div>
     </section>
 
     <section id="view-model" aria-labelledby="tab-model" hidden>
       <div class="lead">
-        <h2>モデルが載るか調べる</h2>
-        <p>Hugging Face の GGUF モデルが、どの機械に載るかを見積もります。ダウンロードも入れ替えもしません。</p>
+        <h2>どの機械に載るか調べる</h2>
       </div>
       <form id="check-form">
-        <label for="hf-url">モデルのページ、ファイルの URL、または owner/repo</label>
+        <label for="hf-url">Hugging FaceのURL、または owner/repo</label>
         <div class="row">
-          <input id="hf-url" type="text" inputmode="url" autocomplete="off" spellcheck="false"
-                 placeholder="owner/repo" required>
+          <input id="hf-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" required>
           <button type="submit" id="check-button">調べる</button>
         </div>
       </form>

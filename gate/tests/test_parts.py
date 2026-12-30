@@ -121,6 +121,23 @@ def test_the_old_tsumgi_as_a_machine(tmp_path):
     asyncio.run(go())
 
 
+def test_a_model_is_weighed_against_each_machine():
+    from tsumgi_gate.model_check import HuggingFaceClient, ModelCheckError, check_model
+    size = 20 * 1024**3
+    files = [{"type": "file", "path": f"m-{q}.gguf", "lfs": {"oid": "a" * 64, "size": size}} for q in ("Q4", "Q8")]
+
+    def hugging_face(req):
+        return httpx.Response(200, json=files if "/tree/" in req.url.path else {"sha": "b" * 40, "cardData": {"license": "mit"}})
+    machines = [{"name": n, "vram_mb": v, "ram_mb": r} for n, v, r in (("big", 24576, 0), ("mixed", 12288, 32768), ("small", 11264, 8192), ("silent", 0, 0))]
+    check = lambda text: asyncio.run(check_model(text, machines, HuggingFaceClient(transport=httpx.MockTransport(hugging_face))))
+    one = check("https://huggingface.co/o/r/blob/main/m-Q4.gguf")
+    assert one["ok"] and [f["verdict"] for f in one["fit"]] == ["fits_gpu", "hybrid", "too_large", "unknown"] and len(one["plan"]) == 3
+    several = check("o/r")
+    assert not several["ok"] and "量子化が複数" in next(c["message"] for c in several["checks"] if c["status"] == "warn")
+    with pytest.raises(ModelCheckError):
+        check("https://example.com/o/r")
+
+
 def test_without_a_password_there_is_no_page(tmp_path):
     app, _ = app_with(tmp_path, lambda r: httpx.Response(200))
     assert not any(route.path.startswith("/admin") for route in app.routes)
@@ -144,7 +161,7 @@ def test_the_page_counts_and_leaves_out_what_nobody_reported(tmp_path):
     assert [(u.get("client"), u.get("kind"), sum(b["count"] for b in u["by"])) for u in page["usage"]["d30"]] == [("kagari", None, 2), (None, None, 1), (None, "bench", 2)]
     assert [u.get("client") for u in page["usage"]["d7"]] == ["kagari", None]
     function = page["functions"][0]
-    assert function["state"] == "stopped" and "since" not in function and function["uses_7d"] == 2 and function["last_used"]["client"] == "kagari"
+    assert function["state"] == "stopped" and "since" not in function and function["last_used"]["client"] == "kagari"
     assert page["machines"] == [{"name": "a", "state": "stopped", "gpus": [{"index": 0, "functions": [], "can_run": ["文章を作る"]}]}]
     assert page["alerts"] == [{"level": "bad", "kind": "failures", "label": "文章を作る", "count": 1, "error": "時間切れ"}]
 

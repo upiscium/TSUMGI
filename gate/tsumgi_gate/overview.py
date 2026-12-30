@@ -111,7 +111,7 @@ def _function(key: str, models: list[Model], label: str, fleet: Fleet) -> dict[s
         if refused := sum(fleet.store.refused(m, min(lent)) for m in entry["models"]):
             entry["refused"] = refused
     else:
-        entry["state"], entry["reason"] = "stopped", f"{'、'.join(entry['runs_on'])}から応答がありません"
+        entry["state"], entry["reason"] = "stopped", f"{'、'.join(entry['runs_on'])}が応答していません"
         if heard := max((m.machine.since for m in models if m.machine.since), default=None):
             entry["since"] = _iso(heard)
     return entry
@@ -142,8 +142,6 @@ def _machine(machine: Machine, functions: _Functions, fleet: Fleet) -> dict[str,
             leaving = waiting or any(m.id in machine.running for m in here)
             gpu["lent"] = {"since": _iso(since), "state": "leaving" if leaving else "free", "waiting": waiting}
         result["gpus"].append(gpu)
-    if cpu := _unique(label(m) for m in models if not m.gpus and machine.config.kind != "openai"):
-        result["cpu_functions"] = cpu
     return result
 
 
@@ -158,7 +156,7 @@ def _alerts(shown: list[dict[str, Any]], machines: list[dict[str, Any]], fleet: 
     for machine in machines:
         for gpu in machine["gpus"]:
             if "temp_c" in gpu and "lent" not in gpu:
-                alerts.append({"level": "warn", "kind": "hot_gpu", "machine": machine["name"], "temp_c": gpu["temp_c"], "labels": gpu["functions"]})
+                alerts.append({"level": "warn", "kind": "hot_gpu", "machine": machine["name"], "temp_c": gpu["temp_c"]})
         memory = fleet.machines[machine["name"]].memory
         if machine["state"] == "up" and memory and memory[1] and memory[0] / memory[1] < LOW_MEMORY:
             alerts.append({"level": "warn", "kind": "low_memory", "machine": machine["name"], "free_mb": round(memory[0])})
@@ -175,7 +173,6 @@ def build(fleet: Fleet, now: float) -> dict[str, Any]:
             failed.setdefault(functions.key(row["kind"], row["model"]), []).append(row)
     for entry in shown:
         real = [r for r in rows if functions.key(r["kind"], r["model"]) == entry["id"] and not (r["client"] or "").startswith(BENCH)]
-        entry["uses_7d"] = sum(r["d7"] for r in real)
         if real:
             last = max(real, key=lambda r: r["last_at"])
             entry["last_used"] = {"at": _iso(last["last_at"]), **({"client": last["client"]} if last["client"] else {})}

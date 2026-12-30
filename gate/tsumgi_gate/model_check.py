@@ -132,14 +132,14 @@ def estimate_fit(weights_mb: float, machines: Sequence[Mapping[str, Any]]) -> li
     for machine in machines:
         vram, ram = _count(machine.get("vram_mb")), _count(machine.get("ram_mb"))
         if not vram:
-            verdict, note = "unknown", "この機械のGPUメモリの大きさが分かりません"
+            verdict = "unknown"
         elif weights_mb <= vram - VRAM_RESERVE_MB:
-            verdict, note = "fits_gpu", "重みがGPUメモリに収まり、会話を覚えておく分の余裕もあります"
+            verdict = "fits_gpu"
         elif ram and weights_mb <= (vram - VRAM_RESERVE_MB) + (ram - HOST_RAM_RESERVE_MB):
-            verdict, note = "hybrid", "一部をふつうのメモリに置く必要があります（MoEモデル向け）。速度は大きく落ちます"
+            verdict = "hybrid"  # part of a MoE model in ordinary memory: it runs, slowly
         else:
-            verdict, note = "too_large", "重みが、GPUメモリとふつうのメモリの合計を超えます"
-        results.append({"machine": machine["name"], "verdict": verdict, "note": note})
+            verdict = "too_large"
+        results.append({"machine": machine["name"], "verdict": verdict})
     return results
 
 
@@ -257,7 +257,7 @@ async def check_model(
     revision = ref.revision or "main"
     status, info, _ = await client.get_json(f"/api/models/{ref.repo_id}", {"revision": revision})
     if status in (401, 403, 404):
-        _check(checks, "reachable", FAIL, "リポジトリが見つからないか、非公開、またはアクセス申請が必要です")
+        _check(checks, "reachable", FAIL, "リポジトリが見つからないか、公開されていません")
         result["ok"] = False
         return result
     if status != 200:
@@ -269,22 +269,22 @@ async def check_model(
     result["revision"] = revision
     result["commit"] = sha
     if info.get("private") or info.get("gated"):
-        _check(checks, "access", FAIL, "ゲート付き・非公開のリポジトリには対応していません")
+        _check(checks, "access", FAIL, "アクセス申請が要るか、非公開なので使えません")
     else:
-        _check(checks, "access", PASS, "公開リポジトリです（アクセス申請は不要）")
+        _check(checks, "access", PASS, "公開されています")
     card = info.get("cardData") if isinstance(info.get("cardData"), dict) else {}
     license_name = card.get("license") if isinstance(card.get("license"), str) else None
     result["license"] = license_name
     _check(
         checks, "license", PASS if license_name else WARN,
-        f"ライセンス: {license_name}" if license_name else "ライセンスが宣言されていません。利用前にモデルカードを確認してください",
+        f"ライセンス: {license_name}" if license_name else "ライセンスが書かれていません。モデルのページで確かめてください",
     )
     gguf = info.get("gguf") if isinstance(info.get("gguf"), dict) else {}
     if gguf:
         result["gguf"] = {k: gguf.get(k) for k in ("architecture", "context_length", "total") if k in gguf}
 
     if not sha:
-        _check(checks, "commit", FAIL, "コミットを特定できないため、ファイルを固定できません")
+        _check(checks, "commit", FAIL, "版（コミット）が分かりません")
         result["ok"] = False
         return result
     tree, truncated = await _list_tree(client, ref.repo_id, sha)
@@ -292,9 +292,9 @@ async def check_model(
     result["files"] = ggufs
     result["truncated"] = truncated
     if truncated:
-        _check(checks, "listing", WARN, f"ファイルが多いため、先頭の {MAX_TREE_PAGES} ページ分で一覧を打ち切りました。一部のファイルが見えていない可能性があります")
+        _check(checks, "listing", WARN, f"ファイルが多く、一部しか読めていません")
     if not ggufs:
-        _check(checks, "format", FAIL, "GGUF ファイルがありません。現在対応しているバックエンドは GGUF のみ読み込めます")
+        _check(checks, "format", FAIL, "GGUFのファイルがありません")
         result["ok"] = False
         return result
     _check(checks, "format", PASS, f"GGUF ファイル {len(ggufs)} 件")
@@ -303,11 +303,11 @@ async def check_model(
     if ref.path is not None:
         selected = shard_group(ggufs, ref.path)
         if not selected:
-            _check(checks, "selection", FAIL, f"{ref.path} はこのリビジョンの GGUF ファイルではありません")
+            _check(checks, "selection", FAIL, f"{ref.path} はGGUFのファイルではありません")
     elif len(ggufs) == 1 or len({_SHARD.sub(r"\g<stem>", f["path"]) for f in ggufs}) == 1:
         selected = shard_group(ggufs, ggufs[0]["path"])
     else:
-        _check(checks, "selection", WARN, "ファイルが複数あります。量子化を選ぶには /blob/ の URL を指定してください")
+        _check(checks, "selection", WARN, "量子化が複数あります。使うファイルのURLを入れてください")
     if selected:
         total_mb = sum(f["size_bytes"] for f in selected) / (1024 * 1024)
         result["selected"] = list(selected)
