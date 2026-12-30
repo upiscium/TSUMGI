@@ -12,6 +12,7 @@ password_hash = "PASTE_THE_HASH_HERE"    # tsumgi-gate hash-password
 [[machines]]
 name = "gpu-1"
 url = "http://gpu-1.example:8080"
+token_file = "/etc/tsumgi-gate/gpu-1.key"  # the same key as LLAMA_SWAP_KEY on that machine
 
 [[machines]]                             # only during a move: another OpenAI-shaped server
 name = "old"

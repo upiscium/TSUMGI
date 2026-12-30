@@ -1,4 +1,5 @@
 # One GPU machine. Adding a model means adding one entry here.
+apiKeys: ["${env.LLAMA_SWAP_KEY}"]   # only the gate has it; it does not start without the variable
 captureBuffer: 0                 # keep no request or response bodies
 healthCheckTimeout: 300
 performance:                     # llama-swap 280 and later; keeps GPU readings while nothing is loaded
@@ -23,12 +24,13 @@ models:
     ttl: 600
     metadata: { kind: embedding, gpus: [2], prefix: { query: "query: ", document: "" } }
   stt:
-    cmd: /opt/whisper/bin/python /opt/tsumgi/serve.py whisper --port ${PORT} --model /models/whisper
+    cmd: /opt/whisper/bin/python /nix/var/nix/profiles/tsumgi-machine/lib/tsumgi/serve.py whisper --port ${PORT} --model /models/whisper
     env: ["CUDA_VISIBLE_DEVICES=2"]
     ttl: 600
     metadata: { kind: transcription, gpus: [2] }
   voicevox-zundamon:             # on the CPU, so it is never lent
-    cmd: voicevox-engine --host 127.0.0.1 --port ${PORT}
+    # Its access log holds the text it reads, so nothing it prints may reach llama-swap's log.
+    cmd: sh -c 'exec voicevox-engine --host 127.0.0.1 --port ${PORT} >/dev/null 2>&1'
     checkEndpoint: /version
     ttl: 600
     metadata:
@@ -37,7 +39,7 @@ models:
       voices: { zundamon-normal: { style: 3, credit: "VOICEVOX:ずんだもん" } }
   jvnv-f1:
     cmd: >
-      /opt/style-bert/bin/python /opt/tsumgi/serve.py style-bert --port ${PORT}
+      /opt/style-bert/bin/python /nix/var/nix/profiles/tsumgi-machine/lib/tsumgi/serve.py style-bert --port ${PORT}
       --model-dir /models/jvnv-f1 --bert /models/bert --dictionary /models/open_jtalk
     ttl: 600
     metadata: { kind: speech, voices: { jvnv-f1-neutral: { credit: "JVNV" } } }

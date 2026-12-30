@@ -28,6 +28,8 @@
       runtimeProfileSupport = pkgs.callPackage ./nix/runtime-profile-support.nix {
         source = self;
       };
+      gate = pkgs.callPackage ./nix/gate.nix { };
+      gateMachine = pkgs.callPackage ./nix/gate-machine.nix { };
       control = pkgs.callPackage ./nix/control-support.nix {
         inherit tsumgi integration;
       };
@@ -205,7 +207,8 @@
     in
     {
       packages.${system} = {
-        inherit tsumgi control worker installer integration;
+        inherit tsumgi control worker installer integration gate;
+        gate-machine = gateMachine;
         runtime-llama-cpp = runtimeLlamaCpp;
         runtime-qwen38-llama-cpp = runtimeQwen38;
         decision-llama-cuda-sm61 = decisionLlamaCuda "61";
@@ -247,7 +250,8 @@
       nixosConfigurations.smoke = moduleSmoke;
 
       checks.${system} = {
-        inherit tsumgi control worker installer integration;
+        inherit tsumgi control worker installer integration gate;
+        gate-machine = gateMachine;
 
         setup-permissions = import ./nix/tests/setup-permissions.nix {
           inherit pkgs integration;

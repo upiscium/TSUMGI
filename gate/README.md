@@ -23,12 +23,37 @@ tsumgi-gate serve gate.toml
 
 It needs `ffmpeg` on the path. Start from [`examples/gate.toml`](examples/gate.toml) and
 [`examples/llama-swap.yaml`](examples/llama-swap.yaml). **To add a model, edit only the llama-swap
-config of its machine**; its `metadata` tells the gate what it is. Each machine must accept
-calls only from the gate, because lending is enforced here. Strata answers only to host names it
+config of its machine**; its `metadata` tells the gate what it is. Strata answers only to host names it
 knows: set `STRATA_ALLOWED_HOSTS` when `url` uses a name.
 
 A service names itself with the `X-TSUMGI-Client` header (`[a-z0-9._-]`, up to 64). The name is not
 checked, so it decides nothing.
+
+## Install it
+
+Both parts are built from the same commit, with the versions that the tests use. The front machine
+gets the gate, every GPU machine gets llama-swap and `serve.py`; the engines and models are yours.
+
+```
+nix build github:upiscium/TSUMGI/COMMIT#gate --profile /nix/var/nix/profiles/tsumgi-gate
+nix build github:upiscium/TSUMGI/COMMIT#gate-machine --profile /nix/var/nix/profiles/tsumgi-machine
+```
+
+Each profile holds its systemd unit in `lib/systemd/system/`. Copy it to `/etc/systemd/system/`,
+create the user it names (or name one that can already read the engines, in a drop-in), put the config
+where it says, then `systemctl enable --now` it. The same command with another commit updates;
+`nix profile rollback --profile PROFILE` and a restart go back.
+
+| File | Holds | Readable by |
+| --- | --- | --- |
+| `/etc/tsumgi-gate/gate.toml`, `/etc/tsumgi-gate/gpu-1.key` | the settings, and the key of one machine | `tsumgi-gate` |
+| `/etc/tsumgi-machine/llama-swap.yaml` | the models | `tsumgi-machine` |
+| `/etc/tsumgi-machine/env` | `LLAMA_SWAP_KEY=` the same key, `LISTEN=` address and port | root |
+
+**Each machine must accept calls only from the gate**, because lending is enforced there. Make the
+key with `openssl rand -hex 32`, and let the firewall admit only the gate: the key travels in plain
+text unless `url` is https. If the page says that a running machine does not answer, look for
+`HTTP 401` in the gate's log: the two keys differ.
 
 ## Lending a GPU
 
