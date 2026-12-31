@@ -58,7 +58,7 @@ function bar(ratio, label) {
 const state = { data: null, lost: false, open: null, ask: null, sending: false, days: "d7", bench: false };
 
 /* ---- 状態 ---- */
-const WORDS = { ready: "使える", asleep: "呼べば動く", busy: "処理中", stopped: "止まっている", lent: "貸し出し中" };
+const WORDS = { ready: "使える", asleep: "待機", busy: "処理中", stopped: "停止", lent: "貸し出し中", unknown: "確認不可" };
 // Ready but not on a GPU: the first call loads it, so it is worth telling apart.
 const look = (f) => (f.state === "ready" && f.loaded === false ? "asleep" : f.state);
 
@@ -82,30 +82,34 @@ function alertText(a) {
     return [`「${a.label}」がこの1時間に${number(a.count)}回失敗しました`, a.error || null];
   }
   if (a.kind === "hot_gpu") return [`${a.machine}のGPUが${a.temp_c}℃です`];
+  if (a.kind === "low_disk") return [`${a.machine}のディスクの残りが${gb(a.free_mb)}GBです`];
   if (a.kind === "low_memory") return [`${a.machine}の空きメモリが${gb(a.free_mb)}GBです`];
   return null;
 }
 
+// A title that is too wide for a phone breaks only at a space or at one of these places.
+const lostTitle = () => ["TSUMGIに", el("wbr"), "つながりません"];
 function lead(title, text, bad) {
   return el("div", { class: bad ? "lead bad" : "lead" }, el("h2", null, title), text ? el("p", null, text) : null);
 }
 
 function summary(d, now) {
   const all = d.functions;
-  const usable = all.filter((f) => f.state === "ready" || f.state === "busy");
+  if (state.lost) return lead(lostTitle(), `下は${clock(new Date(d.generated_at))}の内容です。自動でつなぎ直します。`, true);
+  if (!all.length) return lead(["機能が", el("wbr"), "まだありません"], "機械の設定にモデルを足してください。");
+  // A machine is abnormal when it does not answer, or answers with a warning (heat, memory).
+  const warned = new Set(d.alerts.map((a) => a.machine));
+  const unknown = d.machines.filter((m) => m.state === "unknown");
+  const wrong = d.machines.filter((m) => m.state !== "unknown" && (m.state !== "up" || warned.has(m.name)));
+  const fine = d.machines.length - unknown.length - wrong.length;
+  const title = fine === d.machines.length ? "全機正常稼働"
+    : [fine && `${fine}機正常稼働`, wrong.length && `${wrong.length}機異常`, unknown.length && `${unknown.length}機確認不可`].filter(Boolean).join(" / ");
   const down = all.filter((f) => f.state === "stopped");
-  const lent = all.filter((f) => f.state === "lent");
-  if (state.lost) return lead("TSUMGIにつながりません", `下は${clock(new Date(d.generated_at))}の内容です。自動でつなぎ直します。`, true);
-  if (!all.length) return lead("機能がまだありません", "機械の設定にモデルを足してください。");
-  // A function that stopped within a day is news and leads the page; an older stop is known already.
-  const fresh = down.filter((f) => !f.since || now - new Date(f.since) < 86400000);
-  const some = (list) => `「${list[0].label}」${list.length > 1 ? `など${list.length}つ` : ""}`;
-  const title = fresh.length ? `${some(fresh)}が使えません`
-    : usable.length === all.length ? "すべて使えます"
-      : !down.length ? `${some(lent)}は貸し出し中です` : usable.length ? `${usable.length}つ使えます` : "使える機能がありません";
+  // A stop within a day is news and turns the title red; an older one is known already.
+  const bad = d.alerts.some((a) => a.machine) || down.some((f) => !f.since || now - new Date(f.since) < 86400000);
   // One sentence per reason: a lost machine takes several functions with it, and their rows are marked.
-  const lines = new Set(down.map((f) => `${f.since ? since(f.since, now) : ""}${f.reason}。`));
-  return el("div", null, lead(title, [...lines].join(""), fresh.length > 0 || !usable.length), el("ul", { class: "alerts" }, d.alerts.map((a) => {
+  const lines = new Set(all.filter((f) => f.reason).map((f) => `${f.since ? since(f.since, now) : ""}${f.reason}。`));
+  return el("div", null, lead(title, [...lines].join(""), bad), el("ul", { class: "alerts" }, d.alerts.map((a) => {
     const text = alertText(a);
     return text && el("li", { class: `alert ${a.level}` }, el("b", null, text[0]), text[1] ? el("span", null, text[1]) : null);
   })));
@@ -172,13 +176,14 @@ function gpuRow(g, m, d, now) {
   const free = g.lent && g.lent.state === "free";
   const what = free ? ["貸し出し中", since(g.lent.since, now)]
     : g.lent ? [g.lent.waiting ? `実行中の${g.lent.waiting}件を待っています` : "モデルを降ろしています"]
-      : [g.functions.join("、") || "空き"];
+      // A card that something else uses is not free, even when nobody says what it is.
+      : [g.functions.join("、") || (g.used_mb / g.total_mb > 0.05 ? "" : "空き")];
   const press = free ? "返す" : g.lent ? "取り消す" : "貸す";
   // An idle card holds a few MB; its size is already in the machine's title.
   const used = g.used_mb !== undefined && (g.lent || g.functions.length || g.used_mb / g.total_mb > 0.05);
   return el("li", { class: g.lent ? "lent" : null },
     el("div", { class: "split" }, el("span", null, el("small", null, card(g)), " ", el("b", null, what[0]), what[1] ? el("small", null, ` ${what[1]}`) : null),
-      !state.lost && !asked ? el("button", { type: "button", class: "copy", "data-ask": id, disabled: state.sending, "aria-label": `${m.name}の${card(g)}を${press}` }, press) : null),
+      g.can_lend && !state.lost && !asked ? el("button", { type: "button", class: "copy", "data-ask": id, disabled: state.sending, "aria-label": `${m.name}の${card(g)}を${press}` }, press) : null),
     g.used_mb !== undefined ? bar(g.used_mb / g.total_mb, `GPUメモリ ${Math.round((g.used_mb / g.total_mb) * 100)}%`) : null,
     used || g.busy || g.temp_c ? el("div", { class: "muted split" },
       el("span", null, used ? `${gb(g.used_mb)} / ${gb(g.total_mb)} GB` : null),
@@ -194,8 +199,8 @@ function machineBlock(m, d, now) {
   m.shared = m.gpus.flatMap((g) => g.can_run).filter((name, at, names) => names.indexOf(name) !== at);
   if (m.state !== "up") {
     return el("div", { class: `machine ${m.state}` },
-      el("h3", { class: "split" }, m.name, el("small", null, "応答なし")),
-      cards ? el("p", { class: "muted" }, cards) : null);
+      el("h3", { class: "split" }, m.name, el("small", null, m.state === "unknown" ? "確認不可" : "応答なし")),
+      el("p", { class: "muted" }, cards));
   }
   return el("div", { class: "machine" }, el("h3", { class: "split" }, m.name, el("small", null, cards)),
     m.gpus.length ? el("ul", { class: "gpus" }, m.gpus.map((g) => gpuRow(g, m, d, now))) : null);
@@ -206,7 +211,7 @@ function renderNow(d, now) {
   $("now").className = state.lost ? "lost" : "";
   $("now").replaceChildren(summary(d, now), el("div", { class: "columns" },
     d.functions.length ? el("section", null, head("機能"), el("ul", { class: "functions" }, d.functions.map(functionRow))) : null,
-    d.machines.length ? el("section", null, head("GPUメモリ"), d.machines.map((m) => machineBlock(m, d, now))) : null));
+    d.machines.length ? el("section", null, head("GPUメモリ"), el("div", { class: "machines" }, d.machines.map((m) => machineBlock(m, d, now)))) : null));
 }
 
 /* ---- 利用 ---- */
@@ -215,7 +220,7 @@ function renderUsage(d, now) {
   const rows = all.filter((u) => state.bench || u.kind !== "bench");
   const failed = rows.reduce((sum, u) => sum + sumOf(u, "failed"), 0);
   const times = rows.reduce((sum, u) => sum + total(u), 0);
-  $("usage-head").replaceChildren(lead(times ? `${number(times)}回使われました` : "使われていません", failed ? `うち失敗 ${number(failed)}回` : null));
+  $("usage-head").replaceChildren(lead(`利用回数 ${number(times)}回`, failed ? `うち失敗 ${number(failed)}回` : null), ...(d.usage.missing ? [el("p", { class: "alert warn" }, `${d.usage.missing}の分は入っていません`)] : []));
   $("bench-box").hidden = !all.some((u) => u.kind === "bench");
   $("days-7").setAttribute("aria-pressed", String(state.days === "d7"));
   $("days-30").setAttribute("aria-pressed", String(state.days === "d30"));
@@ -265,7 +270,7 @@ async function refresh() {
     state.lost = false;
   } catch {
     state.lost = true;
-    if (!state.data) $("now").replaceChildren(lead("TSUMGIにつながりません", "自動でつなぎ直します。", true));
+    if (!state.data) $("now").replaceChildren(lead(lostTitle(), "自動でつなぎ直します。", true));
   } finally {
     refreshing = false;
   }
@@ -342,55 +347,10 @@ $("days-7").addEventListener("click", () => { state.days = "d7"; draw(); });
 $("days-30").addEventListener("click", () => { state.days = "d30"; draw(); });
 $("bench").addEventListener("change", (event) => { state.bench = event.target.checked; draw(); });
 
-/* ---- モデルを調べる ---- */
-const VERDICTS = { fits_gpu: "載ります", hybrid: "一部をふつうのメモリに置けば載ります（遅い）", too_large: "載りません", unknown: "見積もれません" };
-const MARKS = { pass: "OK", warn: "注意", fail: "NG" };
-
-function renderCheck(r) {
-  const facts = [["ライセンス", r.license], ["種類", r.gguf && r.gguf.architecture],
-    ["長さ", r.gguf && r.gguf.context_length && `${number(r.gguf.context_length)}トークン`]].filter(([, value]) => value);
-  const list = (checks) => el("ul", { class: "checks" }, checks.map((c) => el("li", null, el("b", { class: c.status }, MARKS[c.status] || c.status), el("span", null, c.message))));
-  const [passed, open] = [r.checks.filter((c) => c.status === "pass"), r.checks.filter((c) => c.status !== "pass")];
-  const chosen = new Set(r.selected.map((f) => f.path));
-  $("check-result").replaceChildren(...[
-    el("p", { class: r.ok ? "alert good" : "alert bad" }, r.ok ? "候補にできます。中身は未確認です。" : "このままでは使えません"),
-    open.length ? list(open) : null,
-    ...r.fit.map((f) => el("div", { class: "machine" }, el("h3", { class: "split" }, f.machine, el("small", null, VERDICTS[f.verdict] || f.verdict)))),
-    facts.length ? el("dl", { class: "more" }, facts.map(([name, value]) => [el("dt", null, name), el("dd", null, value)])) : null,
-    passed.length ? el("details", null, el("summary", null, `問題のない項目 ${passed.length}件`), list(passed)) : null,
-    r.files.length ? el("details", null, el("summary", null, `GGUF ファイル ${r.files.length}個`), el("ul", { class: "files" }, r.files.map((f) =>
-      el("li", { class: chosen.has(f.path) ? "chosen" : null }, el("code", null, f.path), ` ${gb(f.size_bytes / 1048576)}GB`, chosen.has(f.path) ? "（選んだもの）" : null)))) : null,
-    r.plan.length ? el("details", null, el("summary", null, "入れる手順"), el("ol", null, r.plan.map((step) => el("li", null, step)))) : null,
-  ].filter(Boolean)); // replaceChildren would print a null
-}
-
-$("check-form").addEventListener("submit", async (event) => {
-  event.preventDefault();
-  const button = $("check-button");
-  button.disabled = true;
-  button.textContent = "調べています…";
-  $("check-error").hidden = true;
-  try {
-    const response = await fetch("/admin/api/model-check", {
-      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: $("hf-url").value.trim() }),
-    });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) throw new Error(body.error || "調べられませんでした。もう一度押してください。");
-    renderCheck(body);
-  } catch (error) {
-    $("check-error").textContent = error instanceof TypeError ? "TSUMGIにつながりません。もう一度押してください。" : error.message;
-    $("check-error").hidden = false;
-    $("check-result").replaceChildren();
-  } finally {
-    button.disabled = false;
-    button.textContent = "調べる";
-  }
-});
-
 /* ---- 画面の切り替え ---- */
 function show() {
-  const view = ["usage", "model"].includes(location.hash.slice(1)) ? location.hash.slice(1) : "now";
-  for (const name of ["now", "usage", "model"]) {
+  const view = location.hash === "#usage" ? "usage" : "now";
+  for (const name of ["now", "usage"]) {
     $(`view-${name}`).hidden = name !== view;
     if (name === view) $(`tab-${name}`).setAttribute("aria-current", "page");
     else $(`tab-${name}`).removeAttribute("aria-current");

@@ -18,4 +18,6 @@ token_file = "/etc/tsumgi-gate/gpu-1.key"  # the same key as LLAMA_SWAP_KEY on t
 name = "old"
 url = "http://old.example:9000"
 kind = "openai"
-models = [{ id = "chat-27b", kind = "chat", name = "文章を作る", limits = { input_tokens = 122880 } }]
+# console = "http://old.example:9000"    # the old TSUMGI's /admin, if user and password are the same there:
+#                                        # its machines and its usage then appear on this page
+models = [{ id = "chat-27b", kind = "chat", name = "文章生成", limits = { input_tokens = 122880 } }]

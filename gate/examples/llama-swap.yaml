@@ -10,7 +10,7 @@ performance:                     # llama-swap 280 and later; keeps GPU readings 
 
 models:
   coder:                         # needs two GPUs, leaves them after 10 idle minutes
-    name: コードを書く
+    name: Coder
     cmd: strata serve --port ${PORT} --model /models/coder
     env: ["CUDA_VISIBLE_DEVICES=0,1"]
     ttl: 600

@@ -156,7 +156,7 @@ def test_the_page_counts_and_leaves_out_what_nobody_reported(tmp_path):
     store = Store(str(tmp_path / "u.db"))
     fleet = Fleet(Config("", (MachineConfig("a", "http://a"),)), store)
     machine, now = fleet.machines["a"], time.time()
-    machine.models = read_models(machine, {"data": [{"id": "m", "name": "文章を作る", "meta": {"llamaswap": {"gpus": [0]}}}]})
+    machine.models = read_models(machine, {"data": [{"id": "m", "name": "文章生成", "meta": {"llamaswap": {"gpus": [0]}}}]})
     add = lambda client, status, age, error=None: store.db.execute(
         "INSERT INTO calls (started_at, client, kind, model, status, error) VALUES (?, ?, 'chat', 'm', ?, ?)", (now - age, client, status, error))
     add("kagari", "succeeded", 60)
@@ -172,8 +172,8 @@ def test_the_page_counts_and_leaves_out_what_nobody_reported(tmp_path):
     assert [u.get("client") for u in page["usage"]["d7"]] == ["kagari", None]
     function = page["functions"][0]
     assert function["state"] == "stopped" and "since" not in function and function["last_used"]["client"] == "kagari"
-    assert page["machines"] == [{"name": "a", "state": "stopped", "gpus": [{"index": 0, "functions": [], "can_run": ["文章を作る"]}]}]
-    assert page["alerts"] == [{"level": "bad", "kind": "failures", "label": "文章を作る", "count": 1, "error": "時間切れ"}]
+    assert page["machines"] == [{"name": "a", "state": "stopped", "gpus": [{"index": 0, "functions": [], "can_run": ["文章生成"], "can_lend": True}]}]
+    assert page["alerts"] == [{"level": "bad", "kind": "failures", "label": "文章生成", "count": 1, "error": "時間切れ"}]
 
 
 def test_a_call_cut_by_a_restart_is_a_failure(tmp_path):
