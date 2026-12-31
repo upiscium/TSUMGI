@@ -69,6 +69,13 @@ runs, and its record of use added to this one; a call that the gate passed on is
   log says why. After a refused login (`HTTP 401`) it is asked again five minutes later.
 - The page has no lend button meanwhile: an old Worker may use the same GPU, and the gate cannot stop it.
 
+## The sky behind the page
+
+Tokyo, looking south at 21:00 Japan time, on today's date. `ui/sky.js` holds 2,521 stars (magnitude 5.5 and
+brighter) and works out where they stand; it asks no other site. `scripts/make_sky.py` wrote the list from
+[d3-celestial](https://github.com/ofrohn/d3-celestial), which was made from XHIP (Anderson & Francis, 2012;
+VizieR V/137D). Keep `ui/sky.LICENSE.txt` and the credit at the top of `sky.js` wherever the list goes.
+
 ## Lending a GPU
 
 `POST /admin/api/lend` with `{"machine": "gpu-1", "gpus": [0]}` refuses new calls to every model that

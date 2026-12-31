@@ -22,7 +22,6 @@
   --run: #5ee39b;
   --rundim: #17402a;
   --warn: #f08724;
-  --star: #f4e8dc;
   --mincho: "Shippori Mincho B1", "Hiragino Mincho ProN", "Yu Mincho", "Noto Serif JP", "Noto Serif CJK JP", serif;
   --digits: "Barlow Condensed", "Arial Narrow", "Noto Sans JP", "Hiragino Sans", sans-serif;
   color-scheme: dark;
@@ -34,20 +33,10 @@ body {
   margin: 0; min-height: 100vh; position: relative; isolation: isolate; overflow-x: clip; color: var(--text);
   font: 16px/1.55 "Noto Sans JP", "Hiragino Sans", "Yu Gothic UI", system-ui, sans-serif;
 }
-/* 星空。大きさと間隔の違う点を重ね、同じ並びが目立たないようにする */
-body::before, body::after { content: ""; position: absolute; inset: 0; z-index: -2; pointer-events: none; }
-body::before {
-  background:
-    radial-gradient(1.4px 1.4px at 22% 31%, #fff 60%, transparent) 0 0 / 173px 211px,
-    radial-gradient(1px 1px at 71% 12%, #cfcfe6 60%, transparent) 0 0 / 127px 157px,
-    radial-gradient(1px 1px at 38% 78%, #9c9cc4 60%, transparent) 0 0 / 89px 113px,
-    radial-gradient(1.8px 1.8px at 83% 64%, #fff 55%, transparent) 0 0 / 311px 277px,
-    var(--sky);
-}
-body::after {
-  background: radial-gradient(2.4px 2.4px at 30% 22%, var(--star) 45%, transparent) 0 0 / 397px 353px, radial-gradient(2px 2px at 68% 71%, var(--star) 45%, transparent) 0 0 / 461px 409px;
-  animation: twinkle 5s ease-in-out infinite alternate;
-}
+/* 本物の夜空。星は sky.js が置き、明るい星だけがゆっくり点滅する */
+.sky { position: fixed; inset: 0; z-index: -2; overflow: hidden; pointer-events: none; }
+.sky canvas { display: block; }
+.sky i { position: absolute; border-radius: 50%; background: radial-gradient(closest-side, currentColor 45%, transparent); animation: twinkle 5s ease-in-out infinite alternate; }
 @keyframes twinkle { from { opacity: 0.25; } }
 h1, h2, h3, p, ul, ol, dl, dd { margin: 0; }
 ul { padding: 0; list-style: none; }
@@ -126,7 +115,7 @@ main { max-width: 1240px; margin: 0 auto; padding: 0 20px 56px; border-top: 1px 
 .model { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
 .model + .model { margin-top: 4px; }
 .copy { min-height: 38px; padding: 0 12px; border: 1px solid var(--control); background: var(--panel); font-size: 14px; font-weight: 700; }
-.copy:hover { background: var(--red); color: #fff; }
+.copy:hover { background: var(--track); }
 
 /* 機械のカード。右下を落とした板に、GPUごとの目盛り */
 .machines { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 14px; }
@@ -153,7 +142,9 @@ main { max-width: 1240px; margin: 0 auto; padding: 0 20px 56px; border-top: 1px 
 .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .ask .row { margin-top: 10px; }
 .ask button { min-height: 44px; }
-.go { padding: 0 18px; border: 1px solid #fff; background: var(--red); color: #fff; font-weight: 700; }
+.go { padding: 0 18px; border: 1px solid var(--warn); border-bottom-width: 4px; background: var(--panel); color: var(--warn); font-weight: 700; }
+.go:hover { background: var(--track); }
+.go:active { border-bottom-width: 1px; }
 .refused { color: var(--warn); }
 
 /* 利用統計 */
@@ -186,4 +177,4 @@ button[disabled] { opacity: 0.6; cursor: progress; }
   .open > span:nth-child(2) { min-height: 48px; }
   .open .sub { padding-bottom: 10px; }
 }
-@media (prefers-reduced-motion: reduce) { body::after { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .sky i { animation: none; } }
