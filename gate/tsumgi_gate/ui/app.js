@@ -87,14 +87,16 @@ function alertText(a) {
   return null;
 }
 
+// A title that is too wide for a phone breaks only at a space or at one of these places.
+const lostTitle = () => ["TSUMGIに", el("wbr"), "つながりません"];
 function lead(title, text, bad) {
   return el("div", { class: bad ? "lead bad" : "lead" }, el("h2", null, title), text ? el("p", null, text) : null);
 }
 
 function summary(d, now) {
   const all = d.functions;
-  if (state.lost) return lead("TSUMGIにつながりません", `下は${clock(new Date(d.generated_at))}の内容です。自動でつなぎ直します。`, true);
-  if (!all.length) return lead("機能がまだありません", "機械の設定にモデルを足してください。");
+  if (state.lost) return lead(lostTitle(), `下は${clock(new Date(d.generated_at))}の内容です。自動でつなぎ直します。`, true);
+  if (!all.length) return lead(["機能が", el("wbr"), "まだありません"], "機械の設定にモデルを足してください。");
   // A machine is abnormal when it does not answer, or answers with a warning (heat, memory).
   const warned = new Set(d.alerts.map((a) => a.machine));
   const unknown = d.machines.filter((m) => m.state === "unknown");
@@ -268,7 +270,7 @@ async function refresh() {
     state.lost = false;
   } catch {
     state.lost = true;
-    if (!state.data) $("now").replaceChildren(lead("TSUMGIにつながりません", "自動でつなぎ直します。", true));
+    if (!state.data) $("now").replaceChildren(lead(lostTitle(), "自動でつなぎ直します。", true));
   } finally {
     refreshing = false;
   }
