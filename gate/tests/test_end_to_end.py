@@ -56,25 +56,29 @@ def until(check, seconds=20.0):
 
 
 class Stack:
+    first = "coder"
+
+    def models(self) -> dict:
+        engine = f"{sys.executable} {HERE / 'fake_engine.py'} ${{PORT}}"
+        both = {"kind": "chat", "gpus": [0, 1]}
+        return {
+            "coder": {"cmd": engine, "name": "コードを書く", "aliases": ["coder-old"], "metadata": {**both, "limits": {"input_tokens": 131072}}},
+            "broken": {"cmd": "false ${PORT}", "metadata": {"kind": "chat", "gpus": [2]}},
+            "embed": {"cmd": engine, "ttl": 2, "metadata": {"kind": "embedding", "gpus": [2], "prefix": {"query": "query: "}}},
+            "voicevox": {"cmd": engine, "metadata": {"kind": "speech", "engine": "voicevox", "voices": {"zunda": {"style": 3, "credit": "VOICEVOX:ずんだもん"}}}},
+            "jvnv": {"cmd": engine, "metadata": {"kind": "speech", "voices": {"f1": {}}}},
+            "stt": {"cmd": engine, "metadata": {"kind": "transcription", "gpus": [2]}},
+        }
+
     def __init__(self, folder: Path) -> None:
         self.folder, self.log = folder, folder / "engine.log"
         (folder / "bin").mkdir()
         (folder / "bin/nvidia-smi").write_text(SMI)
         (folder / "bin/nvidia-smi").chmod(0o755)
-        engine = f"{sys.executable} {HERE / 'fake_engine.py'} ${{PORT}}"
-        self.swap_port, self.gate_port = port(), port()
-        both = {"kind": "chat", "gpus": [0, 1]}
+        self.swap_port, self.gate_port, models = port(), port(), self.models()
         (folder / "swap.json").write_text(json.dumps({
             "apiKeys": ["${env.LLAMA_SWAP_KEY}"], "captureBuffer": 0, "startPort": port(), "healthCheckTimeout": 30,
-            "models": {
-                "coder": {"cmd": engine, "name": "コードを書く", "aliases": ["coder-old"], "metadata": {**both, "limits": {"input_tokens": 131072}}},
-                "broken": {"cmd": "false ${PORT}", "metadata": {"kind": "chat", "gpus": [2]}},
-                "embed": {"cmd": engine, "ttl": 2, "metadata": {"kind": "embedding", "gpus": [2], "prefix": {"query": "query: "}}},
-                "voicevox": {"cmd": engine, "metadata": {"kind": "speech", "engine": "voicevox", "voices": {"zunda": {"style": 3, "credit": "VOICEVOX:ずんだもん"}}}},
-                "jvnv": {"cmd": engine, "metadata": {"kind": "speech", "voices": {"f1": {}}}},
-                "stt": {"cmd": engine, "metadata": {"kind": "transcription", "gpus": [2]}},
-            },
-            "groups": {"all": {"swap": False, "exclusive": False, "members": ["coder", "broken", "embed", "voicevox", "jvnv", "stt"]}},
+            "models": models, "groups": {"all": {"swap": self.first != "coder", "exclusive": False, "members": list(models)}},
         }))
         (folder / "gate.toml").write_text(f'''
 port = {self.gate_port}
@@ -94,7 +98,7 @@ token_file = "{folder}/gpu-1.key"
         self.swap = self.start_swap()
         self.gate = self.start([sys.executable, "-m", "tsumgi_gate", "serve", str(folder / "gate.toml")], "gate.log")
         self.http = httpx.Client(base_url=f"http://127.0.0.1:{self.gate_port}", timeout=60, trust_env=False)
-        until(lambda: self.function("chat:coder")["state"] == "ready")
+        until(lambda: self.function(f"chat:{self.first}")["state"] == "ready")
 
     def start(self, command, log):
         return subprocess.Popen(command, env=self.env, stdout=open(self.folder / log, "a"), stderr=subprocess.STDOUT)
@@ -124,7 +128,7 @@ token_file = "{folder}/gpu-1.key"
         return response.json()
 
     def chat(self, text, client=None, **more):
-        return self.http.post("/v1/chat/completions", json={"model": "coder", "messages": [{"role": "user", "content": text}], **more},
+        return self.http.post("/v1/chat/completions", json={"model": self.first, "messages": [{"role": "user", "content": text}], **more},
                               headers={"x-tsumgi-client": client} if client else {})
 
     def stop(self):

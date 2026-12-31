@@ -11,6 +11,8 @@ this package does only what it does not do.
 | `store.py` | who called which model, when, and how it ended. Never what was asked or answered |
 | `audio.py` | VOICEVOX's own API, and any recording to 16 kHz mono WAV with ffmpeg |
 | `overview.py`, `admin.py`, `ui/` | the status page |
+| `model_swap.py`, `model_command.py`, `gguf.py` | `tsumgi-model`, on a GPU machine: another model behind the same name, and back |
+| `check_real.py` | asks a real model for what stand-ins cannot show |
 | `engines/serve.py` | Faster-Whisper and Style-Bert-VITS2 as servers that llama-swap can start |
 
 ## Run it
@@ -61,8 +63,50 @@ text unless `url` is https. If the page says that a running machine does not ans
 uses the GPU (503, `gpu_lent`), lets the running ones finish, then unloads those models.
 `/admin/api/return` takes it back; the next call loads the model again. Both survive a restart.
 
+## Changing the model behind a name
+
+`tsumgi-model` runs on the GPU machine and is for llama.cpp with GGUF files. Its settings are in
+[`examples/models.toml`](examples/models.toml), as `/etc/tsumgi-machine/models.toml`. In
+`llama-swap.yaml` the name gets two entries, which must share a group with `swap: true`:
+
+```yaml
+models:
+  chat-27b:
+    cmd: /nix/var/nix/profiles/tsumgi-machine/bin/tsumgi-model run current --port ${PORT}
+    metadata: { kind: chat, gpus: [0, 1], limits: { input_tokens: 188416, output_tokens: 8192 } }
+  chat-27b-candidate:
+    cmd: /nix/var/nix/profiles/tsumgi-machine/bin/tsumgi-model run candidate --port ${PORT}
+    unlisted: true
+    ttl: 600
+groups:
+  chat: { swap: true, exclusive: false, members: [chat-27b, chat-27b-candidate] }
+```
+
+Run it as the user of llama-swap, with its key, in a unit of its own so that a lost connection does not
+matter, and stop it with `systemctl stop`:
+
+```
+systemd-run --pty --unit=tsumgi-model -p User=tsumgi-machine -p TimeoutStopSec=15min -p KillMode=mixed \
+  -p EnvironmentFile=/etc/tsumgi-machine/env /nix/var/nix/profiles/tsumgi-machine/bin/tsumgi-model status
+```
+
+| Command | What it does | Chat stops |
+| --- | --- | --- |
+| `adopt FILE` | once: names the file in use today | no |
+| `pick OWNER/REPO` | which files fit the GPUs and keep the length of the input | no |
+| `put OWNER/REPO/blob/COMMIT/FILE` | downloads, checks the SHA-256, keeps it as the candidate | no |
+| `try --ask-file FILE` | the checks of `check_real.py`, the speed, and your own text, for both models | yes |
+| `switch`, `back` | uses the candidate, or the model from before | yes |
+| `drop previous`, `drop candidate` | deletes the files | no |
+
+The gate refuses new calls meanwhile (503, `model_held`) and lets the running ones finish; the machine
+asks for that at `/machine/hold` of the gate, signed with its own key. After `try` the model in use is
+back, whether the candidate passed, failed, did not start, or you stopped it. After a power cut it is
+too: a trial changes nothing on the disk, and a `switch` that had not finished starts the old model.
+Nothing of your text or the answers is kept.
+
 ## Tests
 
 `pytest` in this directory. The end-to-end tests start the real `llama-swap` (`LLAMA_SWAP` names the
-binary) with stand-ins for the models, and are skipped without it. `tools/check_real.py` asks a real
-model for what stand-ins cannot show: long input, tools and streaming.
+binary) with stand-ins for the models, and are skipped without it. `tsumgi_gate/check_real.py` asks a
+real model for what stand-ins cannot show: long input, tools and streaming.

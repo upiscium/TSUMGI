@@ -20,6 +20,7 @@ test = ["pytest>=8.3"]
 
 [project.scripts]
 tsumgi-gate = "tsumgi_gate.__main__:main"
+tsumgi-model = "tsumgi_gate.model_command:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["tsumgi_gate"]

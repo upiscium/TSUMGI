@@ -54,6 +54,17 @@ async def unless_gone[T](request: Request, work: Awaitable[T]) -> T:
         await asyncio.gather(task, gone, return_exceptions=True)
 
 
+def _named(text: bytes, name: str) -> bytes:
+    """A JSON answer that carries the model name the caller asked for: some callers refuse any other."""
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(data, dict) or data.get("model") in (None, name):
+        return text
+    return json.dumps({**data, "model": name}, ensure_ascii=False).encode()
+
+
 def _outcome(status: int) -> tuple[str, str | None]:
     if status < 400:
         return "succeeded", None
@@ -63,10 +74,10 @@ def _outcome(status: int) -> tuple[str, str | None]:
 class Relay(StreamingResponse):
     """A streamed answer whose call always ends, even when the caller hung up before the first byte."""
 
-    def __init__(self, fleet: Fleet, call: Call, upstream: httpx.Response) -> None:
+    def __init__(self, fleet: Fleet, call: Call, upstream: httpx.Response, name: str) -> None:
         super().__init__(self._relay(), upstream.status_code, media_type=upstream.headers["content-type"],
                          headers={"cache-control": "no-cache", "x-accel-buffering": "no"})
-        self.fleet, self.call, self.upstream = fleet, call, upstream
+        self.fleet, self.call, self.upstream, self.name = fleet, call, upstream, name
         self.outcome: tuple[str, str | None] = ("cancelled", None)  # unless the answer reaches its end
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
@@ -77,11 +88,15 @@ class Relay(StreamingResponse):
             await self.upstream.aclose()
 
     async def _relay(self) -> AsyncIterator[bytes]:
-        end, reason = b"", None
+        end, rest, reason = b"", b"", None
         try:
             async for chunk in self.upstream.aiter_raw():
                 end = (end + chunk)[-64:]
-                yield chunk
+                *lines, rest = (rest + chunk).split(b"\n")  # a piece may end in the middle of a line
+                if lines:
+                    yield b"".join(self._line(line) + b"\n" for line in lines)
+            if rest:
+                yield self._line(rest)
             # llama-swap ends the stream politely even when the engine died in the middle of it.
             if self.upstream.status_code < 400 and b"[DONE]" not in end:
                 reason = "cut_off"
@@ -91,6 +106,9 @@ class Relay(StreamingResponse):
             message = {"message": f"{self.call.model.id} の答えが途中で切れました", "type": "server_error", "code": reason}
             yield f"\n\ndata: {json.dumps({'error': message}, ensure_ascii=False)}\n\n".encode()
         self.outcome = ("failed", reason) if reason else _outcome(self.upstream.status_code)
+
+    def _line(self, line: bytes) -> bytes:
+        return b"data: " + _named(line[6:], self.name) if line.startswith(b"data: {") else line
 
 
 class Api:
@@ -103,6 +121,7 @@ class Api:
             "/v1/audio/speech": self.speech, "/v1/audio/transcriptions": self.transcriptions,
         }
         return [
+            Route("/machine/{action:str}", self.machine, methods=["POST"]),
             Route("/v1/health", lambda _: JSONResponse({"status": "ok"})),
             Route("/v1/ready", self.ready),
             Route("/v1/models", self._guard(self.models)),
@@ -122,6 +141,27 @@ class Api:
             except ClientDisconnect:
                 return Response(status_code=499)
         return guarded
+
+    async def machine(self, request: Request) -> Response:
+        """A machine holds, releases or looks at one of its own models. It signs with the key that the gate uses for it."""
+        signed = request.headers.get("authorization", "").encode()
+        machine = next((m for m in self.fleet.machines.values() if m.config.token
+                        and hmac.compare_digest(signed, f"Bearer {m.config.token}".encode())), None)
+        if machine is None:
+            return error(401, "unauthorized", "機械の鍵が違うか、付いていません", {"www-authenticate": "Bearer"})
+        try:
+            model = (await self._json(request)).get("model")
+            match request.path_params["action"]:
+                case "hold":
+                    return JSONResponse({"running": self.fleet.hold(machine, model)})
+                case "look":
+                    return JSONResponse({"lent": self.fleet.lent_since(self.fleet.own(machine, model)) is not None})
+                case "release":
+                    self.fleet.release(machine, model)
+                    return JSONResponse({})
+            return error(404, "not_found", "その操作はありません")
+        except Refused as exc:
+            return error(exc.status, exc.code, exc.message)
 
     # ---- reading ----
 
@@ -185,7 +225,7 @@ class Api:
             if status != "streaming":
                 self.fleet.end(call, status, reason)
 
-    async def _forward(self, call: Call, path: str, **content: Any) -> Response:
+    async def _forward(self, call: Call, path: str, name: str | None = None, **content: Any) -> Response:
         machine, headers = call.model.machine, self.fleet.headers(call.model.machine)
         if call.client:
             headers["x-tsumgi-client"] = call.client
@@ -194,15 +234,16 @@ class Api:
         kind = upstream.headers.get("content-type", "application/json")
         if not kind.startswith("text/event-stream"):
             try:
-                return Response(await upstream.aread(), upstream.status_code, media_type=kind)
+                answer = await upstream.aread()
+                return Response(_named(answer, name) if name else answer, upstream.status_code, media_type=kind)
             finally:
                 await upstream.aclose()
-        return Relay(self.fleet, call, upstream)
+        return Relay(self.fleet, call, upstream, name or call.model.id)
 
     async def chat(self, request: Request) -> Response:
         data = await self._json(request)
         call = self.fleet.begin(data.get("model"), "chat", client_name(request))
-        return await self._run(request, call, self._forward(call, "/v1/chat/completions", json=data))
+        return await self._run(request, call, self._forward(call, "/v1/chat/completions", data["model"], json=data))
 
     async def embeddings(self, request: Request) -> Response:
         data = await self._json(request)
@@ -213,7 +254,7 @@ class Api:
         elif role is not None and (words := call.model.prefix.get(str(role))):
             texts = data.get("input")
             data["input"] = [f"{words}{t}" for t in texts] if isinstance(texts, list) else f"{words}{texts}"
-        return await self._run(request, call, self._forward(call, "/v1/embeddings", json=data))
+        return await self._run(request, call, self._forward(call, "/v1/embeddings", data["model"], json=data))
 
     async def speech(self, request: Request) -> Response:
         data = await self._json(request)

@@ -29,7 +29,7 @@
         source = self;
       };
       gate = pkgs.callPackage ./nix/gate.nix { };
-      gateMachine = pkgs.callPackage ./nix/gate-machine.nix { };
+      gateMachine = pkgs.callPackage ./nix/gate-machine.nix { tsumgi-gate = gate; };
       control = pkgs.callPackage ./nix/control-support.nix {
         inherit tsumgi integration;
       };
