@@ -33,7 +33,7 @@ class Admin:
         page = lambda name: self._guard(lambda _: _file(name))  # noqa: E731
         return [
             Route("/admin", page("index.html")), Route("/admin/", page("index.html")),
-            Route("/admin/app.js", page("app.js")), Route("/admin/app.css", page("app.css")),
+            Route("/admin/app.js", page("app.js")), Route("/admin/app.css", page("app.css")), Route("/admin/sky.js", page("sky.js")),
             *(Route(f"/admin/fonts/{f.name}", page(f"fonts/{f.name}")) for f in sorted((_UI / "fonts").glob("*.woff2"))),
             Route("/admin/api/overview", self._guard(self.overview)),
             Route("/admin/api/lend", self._guard(self.lend), methods=["POST"]),
