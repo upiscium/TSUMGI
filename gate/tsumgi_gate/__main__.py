@@ -18,6 +18,7 @@ from .api import Api
 from .auth import MIN_LENGTH, Door, hash_password
 from .config import Config, ConfigError, load
 from .fleet import Fleet
+from .old_console import Console
 from .store import Store
 
 
@@ -25,9 +26,10 @@ def create_app(config: Config, transport: httpx.AsyncBaseTransport | None = None
     """``transport`` replaces the network to the machines, for tests."""
     store = Store(config.database)
     fleet = Fleet(config, store, transport)
+    console = next((Console(m, fleet.http) for m in fleet.machines.values() if m.config.console), None)
     routes = Api(fleet).routes()
     if config.admin_user and config.admin_hash:  # without a password there is no page: it can stop models
-        routes += Admin(fleet, Door(config.admin_user, config.admin_hash, config.trusted_proxies)).routes()
+        routes += Admin(fleet, Door(config.admin_user, config.admin_hash, config.trusted_proxies), console).routes()
 
     @contextlib.asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -36,11 +38,13 @@ def create_app(config: Config, transport: httpx.AsyncBaseTransport | None = None
         yield
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
+        if console is not None:
+            await console.stop()
         await fleet.http.aclose()
         store.close()
 
     app = Starlette(routes=routes, lifespan=lifespan)
-    app.state.fleet = fleet
+    app.state.fleet, app.state.console = fleet, console
     return app
 
 

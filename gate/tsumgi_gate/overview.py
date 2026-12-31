@@ -16,10 +16,10 @@ BENCH = "bench-"
 HOT_GPU_C = 80
 LOW_MEMORY = 0.05
 KINDS = {
-    "chat": ("文章を作る", "POST /v1/chat/completions"),
-    "embedding": ("検索用に数値化する", "POST /v1/embeddings"),
-    "speech": ("文字を読み上げる", "POST /v1/audio/speech"),
-    "transcription": ("音声を文字にする", "POST /v1/audio/transcriptions"),
+    "chat": ("文章生成", "POST /v1/chat/completions"),
+    "embedding": ("Embedding", "POST /v1/embeddings"),
+    "speech": ("音声生成", "POST /v1/audio/speech"),
+    "transcription": ("文字起こし", "POST /v1/audio/transcriptions"),
 }
 ERRORS = {
     "timeout": "時間切れ", "unreachable": "機械につながらない", "engine_error": "モデルが失敗を返した",
@@ -83,8 +83,7 @@ def _usage(rows: list[Any], functions: _Functions, window: str) -> list[dict[str
         if entry["error"][1]:
             item["last_error"] = ERRORS[entry["error"][1]]
         result.append(item)
-    # Named services first, then calls without a name, then measurements; most used first in each.
-    return sorted(result, key=lambda i: (0 if "client" in i else 2 if "kind" in i else 1, -sum(b["count"] for b in i["by"])))
+    return result
 
 
 def _function(key: str, models: list[Model], label: str, fleet: Fleet) -> dict[str, Any]:
@@ -127,7 +126,7 @@ def _machine(machine: Machine, functions: _Functions, fleet: Fleet) -> dict[str,
         seen, here = machine.gpus.get(index, {}), [m for m in models if index in m.gpus]
         gpu: dict[str, Any] = {
             "index": index, "functions": _unique(label(m) for m in here if m.id in machine.running),
-            "can_run": _unique(label(m) for m in here),
+            "can_run": _unique(label(m) for m in here), "can_lend": True,
         }
         if name := seen.get("name"):
             gpu["name"] = name[:64].removeprefix("NVIDIA ").removeprefix("GeForce ")
@@ -163,7 +162,19 @@ def _alerts(shown: list[dict[str, Any]], machines: list[dict[str, Any]], fleet: 
     return alerts
 
 
-def build(fleet: Fleet, now: float) -> dict[str, Any]:
+def arrange(page: dict[str, Any]) -> dict[str, Any]:
+    # Most recently used first; never used last. The state must not move a line while someone reads it.
+    page["functions"].sort(key=lambda e: e["label"])
+    page["functions"].sort(key=lambda e: e.get("last_used", {}).get("at", ""), reverse=True)
+    page["machines"].sort(key=lambda m: (m["state"] != "up", m["name"]))
+    # Named services first, then calls without a name, then measurements; most used first in each.
+    for window in ("d7", "d30"):
+        page["usage"][window].sort(key=lambda i: (0 if "client" in i else 2 if "kind" in i else 1, -sum(b["count"] for b in i["by"])))
+    return page
+
+
+def build(fleet: Fleet, now: float, counted_by: str | None = None) -> dict[str, Any]:
+    """``counted_by``: a machine that has its own record of the calls that reached it, so its record counts them."""
     functions = _Functions(fleet.models())
     rows = fleet.store.usage(now)
     shown = [_function(key, models, functions.labels[key], fleet) for key, models in functions.groups.items()]
@@ -177,12 +188,9 @@ def build(fleet: Fleet, now: float) -> dict[str, Any]:
         if real:
             last = max(real, key=lambda r: r["last_at"])
             entry["last_used"] = {"at": _iso(last["last_at"]), **({"client": last["client"]} if last["client"] else {})}
-    # Most recently used first; never used last. The state must not move a line while someone reads it.
-    shown.sort(key=lambda e: e["label"])
-    shown.sort(key=lambda e: e.get("last_used", {}).get("at", ""), reverse=True)
     machines = [_machine(m, functions, fleet) for m in fleet.machines.values()]
-    machines.sort(key=lambda m: (m["state"] != "up", m["name"]))
-    return {
+    counted = [r for r in rows if counted_by is None or r["machine"] != counted_by or r["never_arrived"]]
+    return arrange({
         "generated_at": _iso(now), "functions": shown, "machines": machines, "alerts": _alerts(shown, machines, fleet, failed),
-        "usage": {"d7": _usage(rows, functions, "d7"), "d30": _usage(rows, functions, "d30")},
-    }
+        "usage": {"d7": _usage(counted, functions, "d7"), "d30": _usage(counted, functions, "d30")},
+    })

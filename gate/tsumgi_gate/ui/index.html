@@ -10,9 +10,8 @@
   <header class="bar">
     <h1>TSUMGI</h1>
     <nav class="views" aria-label="画面">
-      <a href="#now" id="tab-now">状態</a>
-      <a href="#usage" id="tab-usage">利用</a>
-      <a href="#model" id="tab-model">モデルを調べる</a>
+      <a href="#now" id="tab-now">稼働状況</a>
+      <a href="#usage" id="tab-usage">利用統計</a>
     </nav>
     <p id="updated"></p>
   </header>
@@ -30,21 +29,6 @@
         <label id="bench-box" hidden><input type="checkbox" id="bench"> 計測を含める</label>
       </div>
       <div id="usage"></div>
-    </section>
-
-    <section id="view-model" aria-labelledby="tab-model" hidden>
-      <div class="lead">
-        <h2>どの機械に載るか調べる</h2>
-      </div>
-      <form id="check-form">
-        <label for="hf-url">Hugging FaceのURL、または owner/repo</label>
-        <div class="row">
-          <input id="hf-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" required>
-          <button type="submit" id="check-button">調べる</button>
-        </div>
-      </form>
-      <p id="check-error" class="alert bad" role="alert" hidden></p>
-      <div id="check-result"></div>
     </section>
   </main>
   <p id="toast" role="status" hidden></p>

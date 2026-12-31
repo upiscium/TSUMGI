@@ -56,13 +56,13 @@ class Store:
                         (status, error, time.time(), call))
 
     def usage(self, now: float) -> list[sqlite3.Row]:
-        """30 days of finished and running calls, counted per caller, model and outcome."""
+        """30 days of finished and running calls, counted per caller, model, machine and outcome."""
         return self.db.execute(
-            """SELECT client, kind, model, status, count(*) AS d30, max(started_at) AS last_at,
+            """SELECT client, kind, model, machine, status, error IS 'unreachable' AS never_arrived, count(*) AS d30, max(started_at) AS last_at,
                       sum(started_at > :week) AS d7, sum(started_at > :hour) AS h1,
                       (SELECT error FROM calls e WHERE e.client IS c.client AND e.model = c.model AND e.status = 'failed'
                          AND c.status = 'failed' ORDER BY e.started_at DESC LIMIT 1) AS last_error
-               FROM calls c WHERE started_at > :month AND status != 'refused' GROUP BY client, kind, model, status""",
+               FROM calls c WHERE started_at > :month AND status != 'refused' GROUP BY client, kind, model, machine, status, never_arrived""",
             {"hour": now - 3600, "week": now - 7 * DAY, "month": now - 30 * DAY}).fetchall()
 
     def refused(self, model: str, since: float) -> int:

@@ -10,6 +10,7 @@ this package does only what it does not do.
 | `fleet.py` | asks each machine what it has and runs, picks one for a call, lends GPUs out |
 | `store.py` | who called which model, when, and how it ended. Never what was asked or answered |
 | `audio.py` | VOICEVOX's own API, and any recording to 16 kHz mono WAV with ffmpeg |
+| `old_console.py` | the old TSUMGI's page, read into this one during a move |
 | `overview.py`, `admin.py`, `ui/` | the status page |
 | `engines/serve.py` | Faster-Whisper and Style-Bert-VITS2 as servers that llama-swap can start |
 
@@ -54,6 +55,19 @@ where it says, then `systemctl enable --now` it. The same command with another c
 key with `openssl rand -hex 32`, and let the firewall admit only the gate: the key travels in plain
 text unless `url` is https. If the page says that a running machine does not answer, look for
 `HTTP 401` in the gate's log: the two keys differ.
+
+## While the old TSUMGI still runs some models
+
+List it as one machine with `kind = "openai"`, and give it `console = "http://old.example:9000"`, the
+address in front of its `/admin`. The page then shows the machines behind it, whether each of its models
+runs, and its record of use added to this one; a call that the gate passed on is counted once.
+
+- Both pages need **the same user and password**. The login of whoever is looking is passed on to that
+  address, and only there; the gate keeps no copy. Its `allowed_hosts`, if set, must contain the host
+  name in `console`.
+- If it does not answer, its models are shown as 停止; if only its page cannot be read, as 確認不可. The
+  log says why. After a refused login (`HTTP 401`) it is asked again five minutes later.
+- The page has no lend button meanwhile: an old Worker may use the same GPU, and the gate cannot stop it.
 
 ## Lending a GPU
 

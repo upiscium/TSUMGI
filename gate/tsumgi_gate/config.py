@@ -28,6 +28,7 @@ class MachineConfig:
     kind: str = "llama-swap"
     token: str | None = None
     models: tuple[Mapping[str, Any], ...] = ()
+    console: str | None = None  # where the old TSUMGI has its own /admin
 
 
 @dataclass(frozen=True)
@@ -68,22 +69,27 @@ def _secret(path: Any, where: str) -> str | None:
 
 
 def _machine(raw: Any) -> MachineConfig:
-    data = _keys(raw, {"name", "url", "kind", "token_file", "models"}, "machines")
+    data = _keys(raw, {"name", "url", "kind", "token_file", "models", "console"}, "machines")
     name, url, kind = data.get("name"), data.get("url"), data.get("kind", "llama-swap")
     if not isinstance(name, str) or not name:
         raise ConfigError("every machine needs a name")
-    if not isinstance(url, str) or urlsplit(url).scheme not in ("http", "https") or not urlsplit(url).hostname:
-        raise ConfigError(f"{name}: url must be http:// or https://")
+    console = data.get("console")
+    for key, value in (("url", url), ("console", url if console is None else console)):
+        if not isinstance(value, str) or urlsplit(value).scheme not in ("http", "https") or not urlsplit(value).hostname:
+            raise ConfigError(f"{name}: {key} must be http:// or https://")
     models = data.get("models", [])
     if kind not in ("llama-swap", "openai"):
         raise ConfigError(f"{name}: kind must be llama-swap or openai")
     if (kind == "openai") != bool(models):
         raise ConfigError(f"{name}: models are listed for kind = \"openai\", and only there")
+    if console is not None and kind != "openai":
+        raise ConfigError(f"{name}: console is only for kind = \"openai\"")
     for model in models:
         _keys(model, {"id", "name", "kind", "limits", "voices"}, f"{name}.models")
         if not isinstance(model.get("id"), str) or model.get("kind") not in KINDS:
             raise ConfigError(f"{name}: a model needs an id and a kind ({', '.join(KINDS)})")
-    return MachineConfig(name, url.rstrip("/"), kind, _secret(data.get("token_file"), f"{name}: token_file"), tuple(models))
+    return MachineConfig(name, url.rstrip("/"), kind, _secret(data.get("token_file"), f"{name}: token_file"), tuple(models),
+                         console.rstrip("/") if console else None)
 
 
 def load(path: str | Path) -> Config:
@@ -105,6 +111,8 @@ def load(path: str | Path) -> Config:
     machines = tuple(_machine(raw) for raw in data.get("machines", []))
     if not machines or len({m.name for m in machines}) != len(machines):
         raise ConfigError("list at least one machine, each with its own name")
+    if sum(m.console is not None for m in machines) > 1:
+        raise ConfigError("only one machine can have a console")
     admin = _keys(data.get("admin", {}), {"user", "password_hash", "trusted_proxies"}, "admin")
     if admin and not (isinstance(admin.get("user"), str) and isinstance(admin.get("password_hash"), str)):
         raise ConfigError("admin needs user and password_hash (make one with: tsumgi-gate hash-password)")
